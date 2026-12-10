@@ -396,7 +396,7 @@ var CENTRES = {
     siteUrl:'https://fd-scheduling.vercel.app/' },
   miranda:  { name:'Miranda Maths Learning Centre', short:'Miranda', email:'miranda@mathnasium.com.au',
     supabaseUrl:'https://ssybgdpjqgrbqirwqsup.supabase.co', supabaseKey:'sb_publishable_kTAjEDS0oHMGsdJ1g9-t7w_9i4vcty7',
-    siteUrl:'https://miranda-site-sand.vercel.app/', sections:true, onlinePerStaff:1 }
+    siteUrl:'https://miranda-site-sand.vercel.app/', sections:true, onlinePerStaff:1, fillLast:['Section 0'] }
 };
 var CENTRE_ID = (typeof window!=='undefined' && window.location && /miranda/i.test(window.location.hostname))? 'miranda' : 'fivedock';
 var CENTRE = CENTRES[CENTRE_ID];
@@ -1145,9 +1145,19 @@ function termBreakPossibleStarts(termBreak, duration){
 // Same "first staffed, under-capacity Pod wins" approach as pickBestPod, just checked against this
 // term break's own coverage instead of the regular weekly podSchedule — reuses podCapacityBlocked
 // directly since capacity math itself doesn't care how a Pod came to be staffed for the window.
+// The order automatic seating tries Pods/Sections in: the list's own order, except any the centre
+// fills last (CENTRES.*.fillLast, by name — Dec 2026, per Allie for Miranda: Section 0 is a strip on
+// the side, "fill it last"). Display order is unchanged.
+function podsInFillOrder(){
+  const last=(CENTRE.fillLast||[]).map(function(n){ return String(n).toLowerCase(); });
+  if(!last.length) return pods;
+  const isLast=function(p){ return last.indexOf(String(p.name||'').toLowerCase())>-1; };
+  return pods.filter(function(p){ return !isLast(p); }).concat(pods.filter(isLast));
+}
 function termBreakPickBestPod(termBreak, weekday, dateKey, start, duration){
-  for(let i=0;i<pods.length;i++){
-    const podId=pods[i].id;
+  const order=podsInFillOrder();
+  for(let i=0;i<order.length;i++){
+    const podId=order[i].id;
     const instructorId=termBreakCoverageFor(termBreak, podId, weekday);
     if(!instructorId) continue;
     if(podCapacityBlocked(podId, dateKey, {start, duration})) continue;
@@ -2770,8 +2780,9 @@ function pickBestPod(weekday, dateKey, start, duration, year, preferredPodId){
     if(podCapacityBlocked(pod.id, dateKey, {start, duration})) return null;
     return pod.id;
   }
-  for(let i=0;i<pods.length;i++){
-    const podId=pods[i].id;
+  const order=podsInFillOrder();
+  for(let i=0;i<order.length;i++){
+    const podId=order[i].id;
     const cov=podCoverageDetail(podId, weekday, start, duration, date);
     if(!cov.primaryInstructorId || !cov.ok) continue; // no instructor nearby, or more than the tolerated unattended gap
     if(podCapacityBlocked(podId, dateKey, {start, duration})) continue;
