@@ -396,7 +396,7 @@ var CENTRES = {
     siteUrl:'https://fd-scheduling.vercel.app/' },
   miranda:  { name:'Miranda Maths Learning Centre', short:'Miranda', email:'miranda@mathnasium.com.au',
     supabaseUrl:'https://ssybgdpjqgrbqirwqsup.supabase.co', supabaseKey:'sb_publishable_kTAjEDS0oHMGsdJ1g9-t7w_9i4vcty7',
-    siteUrl:'https://miranda-site-sand.vercel.app/', sections:true }
+    siteUrl:'https://miranda-site-sand.vercel.app/', sections:true, onlinePerStaff:1 }
 };
 var CENTRE_ID = (typeof window!=='undefined' && window.location && /miranda/i.test(window.location.hostname))? 'miranda' : 'fivedock';
 var CENTRE = CENTRES[CENTRE_ID];
@@ -2462,7 +2462,28 @@ function instructorCombinedPeak(instructorId, dateKey, extra, excludeSessionId){
 // over the ratio? This is the one thing that can ever refuse an online assignment — online has no
 // Pod, so there's no separate capacity check the way a physical booking has.
 function instructorOnlineBlocked(instructorId, dateKey, start, duration, excludeSessionId){
-  return instructorCombinedPeak(instructorId, dateKey, {start:start, duration:duration}, excludeSessionId) > combinedCapFor(instructorId);
+  if(instructorCombinedPeak(instructorId, dateKey, {start:start, duration:duration}, excludeSessionId) > combinedCapFor(instructorId)) return true;
+  return !!ONLINE_PER_STAFF && instructorOnlineOnlyPeak(instructorId, dateKey, {start:start, duration:duration}, excludeSessionId) > ONLINE_PER_STAFF;
+}
+// Online students one instructor may have at once, on top of the combined ratio (Dec 2026, per Allie
+// for Miranda: "cap it at one online per staff"). Set per centre (CENTRES.*.onlinePerStaff); null =
+// no limit of its own (Five Dock — only the combined 1:9 applies to one instructor).
+var ONLINE_PER_STAFF = CENTRE.onlinePerStaff || null;
+function instructorOnlineOnlyPeak(instructorId, dateKey, extra, excludeSessionId){
+  const raw=instructorOnlineSessionsForDay(instructorId, dateKey)
+    .filter(function(s){ return s.id!==excludeSessionId; })
+    .map(function(s){ return {start:s.start, end:s.start+s.duration}; });
+  if(extra) raw.push({start:extra.start, end:extra.start+extra.duration});
+  return peakConcurrencyOf(raw);
+}
+// Why an online assignment was refused, in words (whichever limit it hit).
+function onlineBlockedMessage(instructorId, dateKey, start, duration, excludeSessionId){
+  const instr=findInstructor(instructorId);
+  if(ONLINE_PER_STAFF && instructorOnlineOnlyPeak(instructorId, dateKey, {start:start, duration:duration}, excludeSessionId) > ONLINE_PER_STAFF){
+    return 'Blocked — '+instr.name+' already has '+(ONLINE_PER_STAFF===1? 'an online student' : ONLINE_PER_STAFF+' online students')+' at that time (limit '+ONLINE_PER_STAFF+' per instructor).';
+  }
+  const peak=instructorCombinedPeak(instructorId, dateKey, {start:start, duration:duration}, excludeSessionId);
+  return 'Blocked — this would put '+instr.name+"'s Online group over the combined ratio ("+peak+'/'+combinedCapFor(instructorId)+').';
 }
 // Which instructors are actually on shift (covering some Pod, fully, per the same
 // UNATTENDED_TOLERANCE_MIN-tolerant rule as everywhere else) over this exact window — the only pool
@@ -2667,7 +2688,7 @@ function setSessionOnline(sessionId, instructorId){
   const dateKey=toKey(sess.date);
   if(instructorOnlineBlocked(instructorId, dateKey, sess.start, sess.duration, sess.id)){
     const peak=instructorCombinedPeak(instructorId, dateKey, {start:sess.start, duration:sess.duration}, sess.id);
-    return {ok:false, error:'Blocked — this would put '+instr.name+"'s Online group over the combined ratio ("+peak+'/'+combinedCapFor(instructorId)+').'};
+    return {ok:false, error:onlineBlockedMessage(instructorId, dateKey, sess.start, sess.duration, sess.id)};
   }
   const oldPod=sess.podId? findPod(sess.podId) : null;
   const wasOnline=sess.online;
@@ -4200,8 +4221,7 @@ function confirmBooking(){
   if(isOnline){
     const instr=findInstructor(onlineInstructorId);
     if(instructorOnlineBlocked(onlineInstructorId, dateKey, f.start, f.duration)){
-      const peak=instructorCombinedPeak(onlineInstructorId, dateKey, {start:f.start, duration:f.duration});
-      toast('Blocked — this would put '+instr.name+"'s Online group over the combined ratio ("+peak+'/'+combinedCapFor(onlineInstructorId)+').');
+      toast(onlineBlockedMessage(onlineInstructorId, dateKey, f.start, f.duration));
       return;
     }
     const newSess={id:newId()||('sess'+(nextSessionId++)), studentId:student.id, podId:null, instructorId:onlineInstructorId, instructorId2:null, handoff:null, online:true, date, start:f.start, duration:f.duration, status:'scheduled', bookedBy:'staff', creditId};
@@ -9896,7 +9916,7 @@ function renderBookingModal(){
   const end=f.start!=null? f.start+f.duration : null;
 
   const onlinePeak = (student && f.start!=null && onlineInstr)? instructorCombinedPeak(onlineInstr.id, b.dateKey, {start:f.start, duration:f.duration}) : 0;
-  const onlineOverCapacity = (student && f.start!=null && onlineInstr) && onlinePeak>combinedCapFor(onlineInstr.id);
+  const onlineOverCapacity = (student && f.start!=null && onlineInstr) && instructorOnlineBlocked(onlineInstr.id, b.dateKey, f.start, f.duration);
 
   let cov=null, instr1=null, suited1=true, totallyUnassigned=false, instr2=null, suited2=true;
   if(student && f.start!=null && pod){
@@ -9990,7 +10010,7 @@ function renderBookingModal(){
     html+='<div class="banner warn">⚠️ This puts '+pod.name+' over capacity ('+wouldBePeak+'/'+cap+') — allowed since it\'s today; you\'re looking at the real room, not a projection.</div>';
   }
   if(student && onlineInstr && onlineOverCapacity){
-    html+='<div class="banner danger">⛔ This would put '+onlineInstr.name+"'s Online group over the combined ratio ("+onlinePeak+'/'+combinedCapFor(onlineInstr.id)+') — not allowed, no override.</div>';
+    html+='<div class="banner danger">⛔ '+onlineBlockedMessage(onlineInstr.id, b.dateKey, f.start, f.duration).replace(/^Blocked — /,'')+' Not allowed, no override.</div>';
   }
   if(student && !pod && !isOnline){
     html+='<div class="banner info">ℹ️ No Pod chosen — this books '+student.name+' in, unassigned. Pick a Pod for them any time from the Schedule list.</div>';
