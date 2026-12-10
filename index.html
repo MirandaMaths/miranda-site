@@ -13313,7 +13313,7 @@ function showSetPasswordScreen(errorMsg){
 
     +'<h2>Set your password</h2>'
     +(errorMsg? '<div class="banner danger">'+errorMsg+'</div>' : '')
-    +'<div class="banner accent" id="usernameBanner"><b>Your username is your email address'+(setPasswordEmail? ':' : (EMAIL_LINK? ' — the one this link was emailed to.' : '.'))+'</b>'
+    +'<div class="banner accent" id="usernameBanner" style="display:block;text-align:left"><b>Your username is your email address'+(setPasswordEmail? ':' : (EMAIL_LINK? ' — the one this link was emailed to.' : '.'))+'</b>'
       +(setPasswordEmail? '<div style="font-size:1.05rem;font-weight:700;margin-top:4px;word-break:break-all">'+setPasswordEmail+'</div>' : '')
       +'<div class="small" style="margin-top:4px">Choose a password below. From now on you\'ll sign in with this email address and that password.</div></div>'
     +'<label>Username (your email)</label><input id="setPwEmail" type="email" autocomplete="username" readonly value="'+setPasswordEmail+'" style="background:var(--surface-2)"/>'
