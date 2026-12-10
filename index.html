@@ -396,7 +396,8 @@ var CENTRES = {
     siteUrl:'https://fd-scheduling.vercel.app/' },
   miranda:  { name:'Miranda Maths Learning Centre', short:'Miranda', email:'miranda@mathnasium.com.au',
     supabaseUrl:'https://ssybgdpjqgrbqirwqsup.supabase.co', supabaseKey:'sb_publishable_kTAjEDS0oHMGsdJ1g9-t7w_9i4vcty7',
-    siteUrl:'https://miranda-site-sand.vercel.app/', sections:true, onlinePerStaff:1, fillLast:['Overflow', 'Section 0'] }
+    siteUrl:'https://miranda-site-sand.vercel.app/', sections:true, onlinePerStaff:1, fillLast:['Overflow', 'Section 0'],
+    locations:[{id:'main', name:'Miranda', ratio:8}, {id:'esms', name:'ESMS', ratio:6}] }
 };
 var CENTRE_ID = (typeof window!=='undefined' && window.location && /miranda/i.test(window.location.hostname))? 'miranda' : 'fivedock';
 var CENTRE = CENTRES[CENTRE_ID];
@@ -414,6 +415,87 @@ var SECTION_MODE = !!CENTRE.sections;
 function sectionWords(text){
   if(!SECTION_MODE || text==null) return text;
   return String(text).replace(/\bPod(s?)\b/g, 'Section$1').replace(/\bPOD(S?)\b/g, 'SECTION$1');
+}
+// ---------- Locations (Dec 2026, per Allie: Miranda has a sister room, ESMS — "separate room, own
+// staff", "the ratio is 1 to 6", built as "a full mini-centre" in its own tab) ----------
+// A centre with CENTRES.*.locations runs more than one room. Each Section (pods.location) and each
+// child (students.location) belongs to one; null/'main' = the main room. Rather than teach every
+// screen about rooms, the app works on ONE room at a time: setLocationScope() narrows the global
+// `pods` list to that room's Sections (allPods keeps them all), and sessionsOnDate() returns only that
+// room's sessions — so every booking, seating, ratio and display function that already works from
+// `pods`/sessionsOnDate is automatically scoped. Front desk picks the room with the tabs at the top;
+// a parent sees their own children's room; instructors see everything. Anything done for one child
+// (their regular sessions, make-up options) runs inside withLocation(their room). Instructors are
+// shared between rooms. Five Dock has no locations and none of this does anything there.
+var LOCATIONS = CENTRE.locations || null;
+var currentLocation = 'all';
+var allPods = null, allStudents = null; // every room's Sections / children; `pods` / `students` are the current room's
+// Every child can use the main room; students.location names a SECOND room they may also use
+// (Dec 2026, per Allie: "all ESMS kids have access to book at Miranda, but not all Miranda kids have
+// access to ESMS" — "some kids do ESMS one day and miranda centre another"). Each regular weekly
+// session says which room it's in (student_recurring_slots.location, null = main).
+function podLocation(p){ return (p && p.location) || 'main'; }
+function studentLocation(st){ return (st && st.location) || 'main'; } // their extra room, or 'main'
+function studentLocations(st){ const extra=studentLocation(st); return extra==='main'? ['main'] : ['main', extra]; }
+function studentCanUse(st, loc){ return loc==='all' || studentLocations(st).indexOf(loc)>-1; }
+function slotLocation(st, slot){ const l=(slot && slot.location) || 'main'; return studentCanUse(st, l)? l : 'main'; }
+function sessionLocation(s){
+  if(s.podId){ const p=findPod(s.podId); if(p) return podLocation(p); }
+  // Not seated yet: the room of the regular session it came from, else the main room.
+  const st=findStudent(s.studentId);
+  if(!st || studentLocation(st)==='main') return 'main';
+  const wd=WEEKDAY_KEYS[(s.date.getDay()+6)%7];
+  const slot=(st.recurring||[]).find(function(r){ return r.weekday===wd && r.start===s.start; });
+  return slotLocation(st, slot);
+}
+function locationName(id){ const l=(LOCATIONS||[]).find(function(x){ return x.id===id; }); return l? l.name : ''; }
+function setLocationScope(loc){
+  if(!LOCATIONS) return;
+  if(allPods===null) allPods=pods;
+  if(allStudents===null) allStudents=students;
+  currentLocation=loc||'all';
+  pods = currentLocation==='all'? allPods : allPods.filter(function(p){ return podLocation(p)===currentLocation; });
+  students = currentLocation==='all'? allStudents : allStudents.filter(function(s){ return studentCanUse(s, currentLocation); });
+  if(typeof clearRatioCache==='function') clearRatioCache();
+}
+function withLocation(loc, fn){
+  if(!LOCATIONS) return fn();
+  const prev=currentLocation;
+  setLocationScope(loc);
+  try{ return fn(); } finally { setLocationScope(prev); }
+}
+// Kids per instructor on shift in the current room (8 normally; ESMS 6).
+function locationRatio(){
+  if(!LOCATIONS || currentLocation==='all') return CAPACITY;
+  const l=LOCATIONS.find(function(x){ return x.id===currentLocation; });
+  return (l && l.ratio) || CAPACITY;
+}
+// Which room the app should be working in for whoever is looking: front desk's chosen tab; a parent's
+// own children's room (all of them, if they somehow have kids in both); instructors — everything.
+function applyRoleScope(){
+  if(!LOCATIONS) return;
+  const role=currentUser? currentUser.role : state.role;
+  if(role==='staff'){ setLocationScope(state.location||'main'); return; }
+  if(role==='parent'){
+    const pid=currentUser? currentUser.parentId : state.parentLoggedIn;
+    // Miranda-only families work in the main room; a family with any child who also uses another
+    // room sees everything (their make-up options are still worked out room by room).
+    let extra=false;
+    (allStudents||students).forEach(function(s){ if((s.parentId===pid || (typeof studentGuardians!=='undefined' && studentGuardians.some(function(g){ return g.studentId===s.id && g.parentId===pid; }))) && studentLocation(s)!=='main') extra=true; });
+    setLocationScope(extra? 'all' : 'main');
+    return;
+  }
+  setLocationScope('all');
+}
+function setFrontLocation(loc){ state.location=loc; render(); }
+function locationTabsHtml(){
+  if(!LOCATIONS) return '';
+  const role=currentUser? currentUser.role : state.role;
+  if(role!=='staff') return '';
+  const cur=state.location||'main';
+  return '<div class="tabs" style="margin-bottom:6px">'+LOCATIONS.map(function(l){
+    return '<button class="tab'+(l.id===cur?' active':'')+'" onclick="setFrontLocation(\''+l.id+'\')">📍 '+escapeHtml(l.name)+'</button>';
+  }).join('')+'</div>';
 }
 if(SECTION_MODE && typeof window!=='undefined'){
   (function(){
@@ -1865,7 +1947,7 @@ var enrollmentRequests=[];
 var studentGuardians=[];
 // Every child a parent is connected to: their own (main) children plus any they're linked to.
 function parentStudentIdsFor(parentId){
-  const ids=students.filter(function(s){ return s.parentId===parentId; }).map(function(s){ return s.id; });
+  const ids=(allStudents||students).filter(function(s){ return s.parentId===parentId; }).map(function(s){ return s.id; }); // every room (Locations)
   studentGuardians.forEach(function(g){ if(g.parentId===parentId && ids.indexOf(g.studentId)===-1) ids.push(g.studentId); });
   return ids;
 }
@@ -1896,7 +1978,7 @@ function parentCanManage(studentId){
 }
 var nextEnrollmentRequestId=1;
 
-function findPod(id){ return pods.find(p=>p.id===id); }
+function findPod(id){ return (allPods||pods).find(p=>p.id===id); } // every room's Sections (see setLocationScope)
 function podCapacity(id){ const p=findPod(id); return p? p.capacity : CAPACITY; }
 function podBlocksForDay(podId, weekday){ return (podSchedule[podId] && podSchedule[podId][weekday]) || []; }
 // Who's actually covering a shift block on a given date — the assignment with the latest
@@ -2254,7 +2336,7 @@ function countdownInfoPackUpCustom(exitMinute){
 // keeps the 3-month make-up window demoable without waiting three months in real time.
 function simNow(){ return currentUser ? new Date() : addDays(BASE, state.offsetDays); }
 
-function findStudent(id){ return students.find(s=>s.id===id); }
+function findStudent(id){ return (allStudents||students).find(s=>s.id===id); } // every room's children (see setLocationScope)
 function findInstructor(id){ return instructors.find(i=>i.id===id); }
 function findSession(id){ return sessions.find(s=>s.id===id); }
 function findCredit(id){ return credits.find(c=>c.id===id); }
@@ -2285,7 +2367,15 @@ function sessionsOnDate(dateKey){
     for(let i=0;i<sessions.length;i++){ const s=sessions[i]; const k=toKey(s.date); (map[k]||(map[k]=[])).push(s); }
     sessionDayIndex={arr:sessions, len:sessions.length, map:map};
   }
-  return sessionDayIndex.map[dateKey]||[];
+  const all=sessionDayIndex.map[dateKey]||[];
+  // Locations (Dec 2026): only the room being worked on — see setLocationScope.
+  if(!LOCATIONS || currentLocation==='all') return all;
+  const lk=dateKey+'|'+currentLocation;
+  const memo=sessionDayIndex.loc||(sessionDayIndex.loc={});
+  if(memo[lk] && memo[lk].n===all.length) return memo[lk].list;
+  const list=all.filter(function(s){ return sessionLocation(s)===currentLocation; });
+  memo[lk]={n:all.length, list:list};
+  return list;
 }
 function sessionsForDay(podId, dateKey){
   return sessionsOnDate(dateKey).filter(s=> s.podId===podId && sessionTakesSeat(s));
@@ -2806,9 +2896,11 @@ function pickBestPod(weekday, dateKey, start, duration, year, preferredPodId){
 function slotsWithoutCoverage(slots, duration, year){
   const date=simNow();
   return (slots||[]).filter(function(slot){
-    return !pods.some(function(pod){
-      if(!podEligibleForYear(pod.id, year)) return false;
-      return podCoverageDetail(pod.id, slot.weekday, slot.start, duration, date).ok;
+    return withLocation(slot.location||'main', function(){ // each regular session in its own room (Locations)
+      return !pods.some(function(pod){
+        if(!podEligibleForYear(pod.id, year)) return false;
+        return podCoverageDetail(pod.id, slot.weekday, slot.start, duration, date).ok;
+      });
     });
   });
 }
@@ -2939,7 +3031,13 @@ function applyPlanChanges(){
     due.sort(function(a,b){ return toKey(a.effectiveFrom).localeCompare(toKey(b.effectiveFrom)); });
     const latest=due[due.length-1];
     student.sessionsPerWeek = latest.stopped? 0 : latest.sessionsPerWeek;
-    student.recurring = latest.stopped? [] : latest.recurring;
+    // A plan change doesn't record rooms (Locations, Dec 2026) — a day keeps the room it was in before.
+    const oldRec=student.recurring||[];
+    student.recurring = latest.stopped? [] : (latest.recurring||[]).map(function(r){
+      if(r.location!==undefined) return r;
+      const was=oldRec.find(function(o){ return o.weekday===r.weekday; });
+      return {weekday:r.weekday, start:r.start, location: was? (was.location||null) : null};
+    });
     student.stoppedFrom = latest.stopped? latest.effectiveFrom : null;
     student.planChanges = (student.planChanges||[]).filter(function(pc){ return toKey(pc.effectiveFrom) > toKey(simNow()); });
     // Delete every DUE plan change from the DB once it's been promoted into student.recurring —
@@ -2974,7 +3072,7 @@ function applyPlanChanges(){
         }).then(function(r){
           if(r.error || !newRecurring.length) return r;
           return supabaseClient.from('student_recurring_slots').insert(newRecurring.map(function(rec){
-            return {student_id:student.id, weekday:rec.weekday, start_min:rec.start};
+            return {student_id:student.id, weekday:rec.weekday, start_min:rec.start, location:rec.location||null};
           }));
         }).then(function(r){
           if(r.error) return r;
@@ -3736,7 +3834,17 @@ function awardRoutineHolidayCredit(student, date, weekday){
     }, {onConflict:'id', ignoreDuplicates:true}); });
   });
 }
+// Each regular session is worked out in its own room (Locations, Dec 2026): one pass per room the
+// child can use, each pass only booking that room's weekly sessions.
 function generateRecurringSessions(student, weeksAhead, deferredSessions){
+  if(!LOCATIONS) return generateRecurringSessionsHere(student, weeksAhead, deferredSessions, null);
+  let n=0;
+  studentLocations(student).forEach(function(loc){
+    n+=withLocation(loc, function(){ return generateRecurringSessionsHere(student, weeksAhead, deferredSessions, loc); });
+  });
+  return n;
+}
+function generateRecurringSessionsHere(student, weeksAhead, deferredSessions, onlyLoc){
   // A held spot (Oct 2026) has no real sessions until it's confirmed — it only counts toward
   // permanent availability (see ratioDay's includeHeld).
   if(student.heldUntil) return 0;
@@ -3763,6 +3871,7 @@ function generateRecurringSessions(student, weeksAhead, deferredSessions){
       const plan=studentPlanOn(student.id, date); // respects any scheduled stop/frequency change
       const slot=(plan.recurring||[]).find(function(r){ return r.weekday===weekday; });
       if(!slot) return; // this weekday isn't part of whichever plan governs this date
+      if(onlyLoc && slotLocation(student, slot)!==onlyLoc) return; // another room's session — its own pass books it
       // A session cancelled for just that day (by the parent, or front desk's Cancel) still counts
       // as this occurrence — otherwise it was booked straight back in (Oct 2026, per Allie: "some
       // kids cancelled their session earlier today, but they re-appeared"). Other cancels (Pod
@@ -3856,7 +3965,8 @@ function generateRecurringSessions(student, weeksAhead, deferredSessions){
 }
 function regenerateAllRecurring(){
   let total=0;
-  students.forEach(function(s){ total+=generateRecurringSessions(s, HORIZON_WEEKS); });
+  // Every room's children, each in their own room (generateRecurringSessions scopes itself) — Locations.
+  (allStudents||students).slice().forEach(function(s){ total+=generateRecurringSessions(s, HORIZON_WEEKS); });
   return total;
 }
 function recurringSummary(student){
@@ -5363,7 +5473,20 @@ function sameDayMakeUpCutoffPassed(){ return nowMinutesOfDay()>=MAKEUP_SAME_DAY_
 // when no Pod fits.
 // weekOff (Oct 2026, per Allie: "my parents want to be able to book further into the future") —
 // which Mon–Fri week to search, 0 = this week, any week up to the credit's expiry.
+// Make-up / reschedule options from every room the child can use (Locations, Dec 2026), each worked
+// out in its own room.
 function openSlotsForCredit(credit, weekOff, excludeSessionId){
+  if(!LOCATIONS) return openSlotsForCreditHere(credit, weekOff, excludeSessionId);
+  let opts=[];
+  studentLocations(findStudent(credit.studentId)).forEach(function(loc){
+    opts=opts.concat(withLocation(loc, function(){
+      return openSlotsForCreditHere(credit, weekOff, excludeSessionId).map(function(o){ o.location=loc; return o; });
+    }));
+  });
+  opts.sort(function(a,b){ return toKey(a.date)===toKey(b.date) ? a.start-b.start : new Date(a.date)-new Date(b.date); });
+  return opts;
+}
+function openSlotsForCreditHere(credit, weekOff, excludeSessionId){
   // Parents choose a date + time only — never which Pod or instructor, and never a duration
   // (that's fixed to the student's usual session length). The system auto-assigns a specific
   // qualified, available, under-capacity Pod (or, failing that, an available Online instructor)
@@ -5908,12 +6031,12 @@ function ratioIdx(min){ return Math.floor(min/RATIO_STEP); }
 // Availability Lookup and regular day/time changes) also counts children with a held spot at their
 // regular times; on-the-day checks (make-ups, +30, today) leave them out (Oct 2026, per Allie: "i
 // dont want it to affect on-the-day availability, just permanent availability").
-function heldSpotStudents(){ return students.filter(function(s){ return s.heldUntil && !isStudentInactive(s); }); }
+function heldSpotStudents(){ return students.filter(function(s){ return s.heldUntil && !isStudentInactive(s) && (!LOCATIONS || currentLocation==='all' || studentLocation(s)===currentLocation); }); }
 function ratioDay(dateKey, includeHeld){
   // Cleared on every render(); the signature (worked out once per render) catches anything else.
   const held=includeHeld? heldSpotStudents() : [];
   const sig=ratioDataSig()+'|'+held.map(function(s){ return s.id+s.recurring.length; }).join(',');
-  const cacheKey=dateKey+(includeHeld?'|held':'');
+  const cacheKey=dateKey+(includeHeld?'|held':'')+'|'+currentLocation; // per room (Locations, Dec 2026)
   if(ratioDayCache[cacheKey] && ratioDayCache[cacheKey].sig===sig) return ratioDayCache[cacheKey];
   const n=ratioIdx(24*60), date=new Date(dateKey);
   const capIn=new Array(n).fill(0), capOn=new Array(n).fill(0), kidsIn=new Array(n).fill(0), kidsOn=new Array(n).fill(0);
@@ -5935,7 +6058,7 @@ function ratioDay(dateKey, includeHeld){
   for(let i=0;i<n;i++){
     Object.keys(onShift[i]).forEach(function(id){
       const cap=combinedCapFor(id);
-      capIn[i]+=Math.min(CAPACITY, cap);
+      capIn[i]+=Math.min(locationRatio(), cap); // 8 per instructor, or the room's own ratio (ESMS 1:6)
       capOn[i]+=Math.max(0, cap-CAPACITY);
     });
   }
@@ -6420,6 +6543,7 @@ function releaseSpotHold(studentId){
     && !studentGuardians.some(function(g){ return g.parentId===parent.id; });
   if(!confirm('Release the spot held for '+s.name+'?\n\n'+s.name+' will be removed'+(dropParent? ', along with '+parent.name+'\'s parent record (only created for this hold)' : '')+'. This can\'t be undone.')) return;
   students=students.filter(function(x){ return x.id!==s.id; });
+  if(allStudents && allStudents!==students) allStudents=allStudents.filter(function(x){ return x.id!==s.id; }); // Locations
   sessions=sessions.filter(function(x){ return x.studentId!==s.id; });
   if(dropParent) parents=parents.filter(function(p){ return p.id!==parent.id; });
   refreshParentStudentIds();
@@ -6554,7 +6678,10 @@ function saveNewStudent(){
     .filter(function(r){ return r.preferredPodId; })
     .map(function(r){ return {podId:r.preferredPodId, effectiveFrom:new Date(toKey(simNow())), weekday:r.weekday}; });
   if(preferredPodAssignments.length) newStudent.podAssignments=preferredPodAssignments;
+  // Locations (Dec 2026): a child enrolled from the ESMS tab belongs to ESMS.
+  if(LOCATIONS && currentLocation!=='all' && currentLocation!=='main') newStudent.location=currentLocation;
   students.push(newStudent);
+  if(allStudents && allStudents!==students) allStudents.push(newStudent);
   // Every remote write below is chained into ONE ordered sequence — parent (if new) -> student ->
   // recurring slots -> pod assignments -> the recurring sessions generateRecurringSessions() creates
   // further down — rather than each firing as its own independent, unordered request. Several of
@@ -6572,7 +6699,8 @@ function saveNewStudent(){
         id:newStudent.id, parent_id:newStudent.parentId, name:newStudent.name, year:newStudent.year, base_year:newStudent.baseYear,
         year_baseline:newStudent.yearBaseline, duration:newStudent.duration, sessions_per_week:newStudent.sessionsPerWeek,
         start_date:toKey(newStudent.startDate),
-        held_until: newStudent.heldUntil? toKey(newStudent.heldUntil) : null, held_new_parent: !!newStudent.heldNewParent
+        held_until: newStudent.heldUntil? toKey(newStudent.heldUntil) : null, held_new_parent: !!newStudent.heldNewParent,
+        location: newStudent.location||null
       });
     }).then(function(r){
       if(r.error || !newStudent.recurring.length) return r;
@@ -6625,7 +6753,7 @@ function saveNewStudent(){
 // edit here; "reassign parent" covers the other half of "who this student belongs to".
 function openEditStudentForm(studentId){
   const student=findStudent(studentId);
-  state.editStudentForm={studentId, name:student.name, year:student.year, parentId:student.parentId, error:''};
+  state.editStudentForm={studentId, name:student.name, year:student.year, parentId:student.parentId, location:studentLocation(student), error:''};
   render();
 }
 function closeEditStudentForm(){ state.editStudentForm=null; render(); }
@@ -6637,6 +6765,31 @@ function saveEditStudent(){
   if(schoolYearMissing(f.year)){ f.error='Choose a school year.'; render(); return; }
   if(!f.parentId){ f.error='Choose a parent.'; render(); return; }
   student.name=f.name.trim();
+  // Which rooms the child may use (Locations, Dec 2026). Adding a room changes nothing until one of
+  // their regular days is set to it ("Edit schedule"); taking it away moves any regular days that
+  // were there back to the main room, and their upcoming sessions there get re-seated.
+  if(LOCATIONS && f.location && f.location!==studentLocation(student)){
+    const oldExtra=studentLocation(student);
+    student.location = f.location==='main'? null : f.location;
+    const lost=(student.recurring||[]).filter(function(r){ return r.location && !studentCanUse(student, r.location); });
+    lost.forEach(function(r){ r.location=null; });
+    const todayKey=toKey(simNow());
+    const moved=sessions.filter(function(s){
+      if(s.studentId!==student.id || s.status!=='scheduled' || toKey(s.date)<todayKey || s.online || !s.podId) return false;
+      const p=findPod(s.podId); return p && podLocation(p)===oldExtra && !studentCanUse(student, oldExtra);
+    });
+    moved.forEach(function(s){ s.podId=null; s.instructorId=null; s.instructorId2=null; s.handoff=null; });
+    dbWrite('changing which rooms a student can use', function(){
+      return supabaseClient.from('students').update({location:student.location}).eq('id', student.id).then(function(r){
+        if(r.error || !lost.length) return r;
+        return supabaseClient.from('student_recurring_slots').update({location:null}).eq('student_id', student.id);
+      }).then(function(r){
+        if((r && r.error) || !moved.length) return r;
+        return supabaseClient.from('sessions').update({pod_id:null, instructor_id:null, instructor_id_2:null, handoff_min:null}).in('id', moved.map(function(s){ return s.id; }));
+      });
+    });
+    regenerateAllRecurring();
+  }
   // A plain student.year=... would get silently clobbered the next time applyPromotions() runs
   // (advancing the clock, or any real day rollover) — that recomputes year fresh from baseYear/
   // yearBaseline every time, exactly the way saveNewStudent() sets them at enrollment. Re-pinning
@@ -6805,14 +6958,14 @@ function renderEditInstructorModal(){
 function openRecurringForm(studentId){
   const student=findStudent(studentId);
   const starts=possibleStarts(student.duration);
-  let slots = (student.recurring||[]).map(function(r){ return {weekday:r.weekday, start:r.start}; });
-  while(slots.length<student.sessionsPerWeek) slots.push({weekday:'Mon', start:starts[0]});
+  let slots = (student.recurring||[]).map(function(r){ return {weekday:r.weekday, start:r.start, location:r.location||null}; });
+  while(slots.length<student.sessionsPerWeek) slots.push({weekday:'Mon', start:starts[0], location:null});
   slots=slots.slice(0,student.sessionsPerWeek);
   // Snapshot of what each row actually was BEFORE this edit, kept untouched for the life of the
   // form purely to show "Currently: ..." next to each picker (see renderRecurringPickers) — slots
   // itself gets overwritten row by row as the pickers change, so without a separate copy there'd be
   // nothing left to compare against once you started editing.
-  state.recurringForm={studentId, slots, originalSlots: slots.map(function(s){ return {weekday:s.weekday, start:s.start}; }), duration:student.duration};
+  state.recurringForm={studentId, slots, originalSlots: slots.map(function(s){ return {weekday:s.weekday, start:s.start, location:s.location}; }), duration:student.duration};
   render();
 }
 function closeRecurringForm(){ state.recurringForm=null; render(); }
@@ -6839,7 +6992,7 @@ function setRecurringSlot(idx, field, value){
 function saveRecurringForm(){
   const f=state.recurringForm;
   const student=findStudent(f.studentId);
-  student.recurring = f.slots.map(function(s){ return {weekday:s.weekday, start:s.start}; });
+  student.recurring = f.slots.map(function(s){ return {weekday:s.weekday, start:s.start, location:(s.location && s.location!=='main')? s.location : null}; });
 
   // New session length (Oct 2026) — set before the sessions are regenerated below, since they're
   // booked at student.duration. Make-up credits that don't record their own length were earned at
@@ -6863,7 +7016,7 @@ function saveRecurringForm(){
     return supabaseClient.from('student_recurring_slots').delete().eq('student_id', student.id).then(function(){
       if(!student.recurring.length) return;
       return supabaseClient.from('student_recurring_slots').insert(student.recurring.map(function(rec){
-        return {student_id:student.id, weekday:rec.weekday, start_min:rec.start};
+        return {student_id:student.id, weekday:rec.weekday, start_min:rec.start, location:rec.location||null};
       }));
     });
   });
@@ -7443,9 +7596,10 @@ function render(){
   const overlayY=prevOverlay? prevOverlay.scrollTop : 0;
   // Fresh ratio numbers every screen update, so a shift edit (times, instructor, one-off cover)
   // shows straight away in the Availability Lookup and parents' options (Oct 2026).
+  applyRoleScope(); // which room (Locations, Dec 2026) — before anything is worked out
   clearRatioCache();
   const perfStart=performance.now();
-  app.innerHTML = sectionWords(renderTop() + renderTabs() + installPromptHtml() + pushPromptHtml() + renderRole() + (state.toast? '<div class="toast">'+state.toast+'</div>':'') + renderFooter() + (currentUser? appHelpModalHtml() : ''));
+  app.innerHTML = sectionWords(renderTop() + renderTabs() + locationTabsHtml() + installPromptHtml() + pushPromptHtml() + renderRole() + (state.toast? '<div class="toast">'+state.toast+'</div>':'') + renderFooter() + (currentUser? appHelpModalHtml() : ''));
   notePerf(performance.now()-perfStart);
   // …but a different page starts at the top (Dec 2026, per Allie: "when i load a page on the site its
   // scrolling me automatically again") — keeping the old position made a newly opened tab land
@@ -10807,12 +10961,19 @@ function renderHoldModal(){
 // student's schedule (renderRecurringModal, renderPlanChangeModal) pass this; enrollment has no
 // "currently" to show. originals[idx] missing (the row is new, beyond what they already had) reads
 // as "New session" rather than a currently-blank line.
-function renderRecurringPickers(slots, starts, setter, podSetter, originals){
+function renderRecurringPickers(slots, starts, setter, podSetter, originals, roomStudent){
   let html='';
+  // Which room each regular session is in (Locations, Dec 2026) — only for a child who can attend more than one.
+  const rooms = (LOCATIONS && roomStudent)? studentLocations(roomStudent) : [];
   slots.forEach(function(s, idx){
     if(originals){
       const orig=originals[idx];
-      html+='<div class="small muted" style="margin-bottom:2px">'+(orig? 'Currently: '+orig.weekday+' '+minToLabel(orig.start) : 'New session')+'</div>';
+      html+='<div class="small muted" style="margin-bottom:2px">'+(orig? 'Currently: '+orig.weekday+' '+minToLabel(orig.start)+(rooms.length>1? ' · '+escapeHtml(locationName(orig.location||'main')) : '') : 'New session')+'</div>';
+    }
+    if(rooms.length>1){
+      html+='<div style="margin-bottom:4px"><label>Room</label><select onchange="'+setter+'('+idx+',\'location\',this.value)">'
+        +rooms.map(function(l){ return '<option value="'+l+'"'+(l===(s.location||'main')?' selected':'')+'>'+escapeHtml(locationName(l))+'</option>'; }).join('')
+        +'</select></div>';
     }
     html+='<div class="row2 recurring-row"><div><label>Day '+(idx+1)+'</label><select onchange="'+setter+'('+idx+',\'weekday\',this.value)">'
         +WEEKDAY_KEYS.map(function(d){ return '<option value="'+d+'"'+(d===s.weekday?' selected':'')+'>'+d+'</option>'; }).join('')
@@ -11040,6 +11201,15 @@ function renderEditStudentModal(){
       return '<option value="'+p.id+'"'+(p.id===f.parentId?' selected':'')+'>'+p.name+' ('+p.email+')</option>';
     }).join('')
     +'</select>';
+  if(LOCATIONS){
+    const mainName=locationName('main');
+    html+='<label>Can attend</label><select onchange="setEditStudentField(\'location\', this.value)">'
+      +LOCATIONS.map(function(l){ return '<option value="'+l.id+'"'+(l.id===f.location?' selected':'')+'>'+escapeHtml(l.id==='main'? mainName+' only' : mainName+' + '+l.name)+'</option>'; }).join('')
+      +'</select>';
+    html+='<p class="small muted" style="margin-top:-6px">'+(f.location==='main'
+      ? 'Only '+escapeHtml(mainName)+'\'s times are offered.'+(studentLocation(student)!=='main'? ' Any regular days at '+escapeHtml(locationName(studentLocation(student)))+' move back to '+escapeHtml(mainName)+'.' : '')
+      : 'Both rooms\' times are offered for make-ups. Set which room each regular day is in with "Edit schedule".')+'</p>';
+  }
   html+='<p class="small muted" style="margin-top:-6px">For their regular day/time schedule, use "Edit schedule" instead; for a frequency change or stopping, use "Stop / change plan" — both apply from a chosen date rather than right away.</p>';
   html+=renderGuardiansSection(student, f);
   if(f.error) html+='<div class="banner danger">'+f.error+'</div>';
@@ -11067,7 +11237,7 @@ function renderRecurringModal(){
   if(duration!==student.duration){
     html+='<div class="banner info">All of '+student.name+'’s regular sessions change from '+student.duration+' to '+duration+' minutes, from today. Upcoming regular sessions are re-booked at the new length; one-off and make-up sessions aren’t changed.</div>';
   }
-  html+=renderRecurringPickers(f.slots, starts, 'setRecurringSlot', null, f.originalSlots);
+  html+=renderRecurringPickers(f.slots, starts, 'setRecurringSlot', null, f.originalSlots, findStudent(f.studentId));
   html+='<div style="display:flex;gap:8px;margin-top:10px;justify-content:flex-end">'
     +'<button class="btn ghost" onclick="closeRecurringForm()">Cancel</button>'
     +'<button class="btn primary" onclick="saveRecurringForm()">Save schedule</button>'
@@ -13243,12 +13413,13 @@ function renderSlotPicker(credit, rescheduleSessionId){
       // An Online option's podId is a real null — pass '' through the onclick (never the string
       // "null") and let the trailing `true` tell bookSlot to stamp the session as Online.
       const args='\''+toKey(o.date)+'\','+o.start+','+o.duration+',\''+(o.online? '' : (o.podId||''))+'\',\''+(o.instructorId||'')+'\','+(!!o.online);
-      const when=fmtShort(o.date)+', '+rangeLabel(o.start,o.duration)+(o.online?' (Online)':'');
-      html+='<button class="btn sm '+(o.online?'ghost':'primary')+'" title="Book '+rangeLabel(o.start,o.duration)+(o.online?' (Online)':'')+'" onclick="'
+      const room=(o.location && o.location!=='main')? ' at '+locationName(o.location) : ''; // Locations (Dec 2026)
+      const when=fmtShort(o.date)+', '+rangeLabel(o.start,o.duration)+(o.online?' (Online)':'')+room;
+      html+='<button class="btn sm '+(o.online?'ghost':'primary')+'" title="Book '+rangeLabel(o.start,o.duration)+(o.online?' (Online)':'')+room+'" onclick="'
         +(rescheduleSessionId
           ? 'if(confirm(\'Move this session to '+when+'?\')) rescheduleToSlot(\''+rescheduleSessionId+'\','+args+')'
           : 'if(confirm(\'Book a make-up on '+when+'?\')) bookSlot(\''+credit.id+'\','+args+')')
-        +'">'+minToLabel(o.start)+(o.online?' · Online':'')+'</button>';
+        +'">'+minToLabel(o.start)+(o.online?' · Online':'')+(room? ' · '+escapeHtml(locationName(o.location)) : '')+'</button>';
     });
     html+='</div>';
   });
@@ -13857,14 +14028,14 @@ function fetchInstructorsGroup(){
 
 function fetchPodsGroup(){
   return Promise.all([
-    fetchTablePaginated('pods','id,name,capacity'),
+    fetchTablePaginated('pods','id,name,capacity,location'),
     fetchTablePaginated('pod_shift_blocks','id,pod_id,weekday,start_min,end_min,closes_late'),
     fetchTablePaginated('pod_shift_assignments','block_id,instructor_id,effective_from'),
     fetchTablePaginated('pod_shift_one_off_coverage','block_id,the_date,instructor_id'),
   ]).then(function(t){
     const [podRows,blockRows,assignRows,coverRows]=t;
     // Dec 2026: rows now load in id order (see fetchTablePaginated), so sort pods by name — POD 1, POD 2 … POD 10, SINGLES.
-    pods=podRows.map(function(r){ return {id:r.id, name:r.name, capacity:r.capacity}; })
+    pods=podRows.map(function(r){ return {id:r.id, name:r.name, capacity:r.capacity, location:r.location||null}; })
       .sort(function(a,b){ return String(a.name||'').localeCompare(String(b.name||''), undefined, {numeric:true, sensitivity:'base'}); });
 
     podSchedule={};
@@ -13884,6 +14055,7 @@ function fetchPodsGroup(){
     Object.keys(podSchedule).forEach(function(pid){ Object.keys(podSchedule[pid]).forEach(function(wd){
       podSchedule[pid][wd].sort(function(a,b){ return a.start-b.start; }); // earliest shift first
     }); });
+    if(LOCATIONS){ allPods=pods; setLocationScope(currentLocation); } // every room's Sections kept; `pods` = current room
   });
 }
 
@@ -13902,8 +14074,8 @@ function fetchPodDayOverridesGroup(){
 function fetchStudentsGroup(){
   const mySeq=nextGroupSeq('students');
   return Promise.all([
-    fetchTablePaginated('students','id,parent_id,name,year,base_year,year_baseline,duration,sessions_per_week,notes,start_date,stopped_from,held_until,held_new_parent'),
-    fetchTablePaginated('student_recurring_slots','student_id,weekday,start_min'),
+    fetchTablePaginated('students','id,parent_id,name,year,base_year,year_baseline,duration,sessions_per_week,notes,start_date,stopped_from,held_until,held_new_parent,location'),
+    fetchTablePaginated('student_recurring_slots','student_id,weekday,start_min,location'),
     fetchTablePaginated('student_holds','id,student_id,start_date,end_date,note,credits_issued'),
     fetchTablePaginated('student_pod_assignments','id,student_id,pod_id,effective_from,weekday,online,instructor_id'),
     fetchTablePaginated('student_plan_changes','id,student_id,effective_from,stopped,sessions_per_week'),
@@ -13914,14 +14086,14 @@ function fetchStudentsGroup(){
     const [studentRows,slotRows,holdRows,podAssignRows,planChangeRows,planChangeRecurRows,guardianRows]=t;
     studentGuardians=guardianRows.map(function(g){ return {studentId:g.student_id, parentId:g.parent_id, receivesEmails:g.receives_emails!==false, canManage:g.can_manage!==false}; });
     students=studentRows.map(function(r){ return {
-      id:r.id, parentId:r.parent_id, name:r.name, year:r.year, baseYear:r.base_year, yearBaseline:r.year_baseline,
+      id:r.id, parentId:r.parent_id, name:r.name, year:r.year, baseYear:r.base_year, yearBaseline:r.year_baseline, location:r.location||null,
       duration:r.duration, sessionsPerWeek:r.sessions_per_week, startDate: r.start_date? new Date(r.start_date) : null,
       // Read back in Oct 2026 — applyPlanChanges() now persists a stop once it takes effect, but this
       // was never loaded at all, so isStudentInactive() only ever held for the one tab that happened to
       // apply the stop, and only until its next refresh.
       stoppedFrom: r.stopped_from? new Date(r.stopped_from) : null,
       heldUntil: r.held_until? new Date(r.held_until) : null, heldNewParent: !!r.held_new_parent, // spot hold (Oct 2026)
-      recurring: slotRows.filter(function(s){ return s.student_id===r.id; }).map(function(s){ return {weekday:s.weekday, start:s.start_min}; }),
+      recurring: slotRows.filter(function(s){ return s.student_id===r.id; }).map(function(s){ return {weekday:s.weekday, start:s.start_min, location:s.location||null}; }),
       holds: holdRows.filter(function(h){ return h.student_id===r.id; }).map(function(h){ return {id:h.id, start:new Date(h.start_date), end:new Date(h.end_date), note:h.note||'', creditsIssued:h.credits_issued||0}; }),
       podAssignments: podAssignRows.filter(function(a){ return a.student_id===r.id; }).map(function(a){ return {podId:a.pod_id, effectiveFrom:new Date(a.effective_from), weekday:a.weekday||null, online:a.online||false, instructorId:a.instructor_id||null}; }),
       planChanges: planChangeRows.filter(function(pc){ return pc.student_id===r.id; }).map(function(pc){ return {
@@ -13939,6 +14111,7 @@ function fetchStudentsGroup(){
     // parent login). Recomputing it here, every time students loads, keeps it correct regardless of
     // which groups were actually requested — no extra network call, since `parents` itself is
     // already in memory; this just re-derives one field on it from the students array just fetched.
+    if(LOCATIONS){ allStudents=students; setLocationScope(currentLocation); } // every room's children kept; `students` = current room
     if(typeof parents!=='undefined' && parents && parents.length){
       parents.forEach(function(p){ p.studentIds = parentStudentIdsFor(p.id); });
     }
