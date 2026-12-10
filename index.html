@@ -456,7 +456,7 @@ function setLocationScope(loc){
   currentLocation=loc||'all';
   pods = currentLocation==='all'? allPods : allPods.filter(function(p){ return podLocation(p)===currentLocation; });
   students = currentLocation==='all'? allStudents : allStudents.filter(function(s){ return studentCanUse(s, currentLocation); });
-  if(typeof clearRatioCache==='function') clearRatioCache();
+  // (ratioDay's cache is already kept per room, so nothing to clear here.)
 }
 function withLocation(loc, fn){
   if(!LOCATIONS) return fn();
@@ -6055,11 +6055,13 @@ function ratioDay(dateKey, includeHeld){
       for(let i=ratioIdx(sh.start); i<ratioIdx(sh.end) && i<n; i++) onShift[i][sh.instructorId]=true;
     });
   });
+  const staffN=new Array(n).fill(0); // how many instructors are on at each moment (under-ratio alerts)
   for(let i=0;i<n;i++){
     Object.keys(onShift[i]).forEach(function(id){
       const cap=combinedCapFor(id);
       capIn[i]+=Math.min(locationRatio(), cap); // 8 per instructor, or the room's own ratio (ESMS 1:6)
       capOn[i]+=Math.max(0, cap-CAPACITY);
+      staffN[i]++;
     });
   }
   sessionsOnDate(dateKey).forEach(function(s){
@@ -6075,7 +6077,7 @@ function ratioDay(dateKey, includeHeld){
       for(let i=ratioIdx(r.start); i<ratioIdx(r.start+s.duration) && i<n; i++) kidsIn[i]++;
     });
   });
-  return (ratioDayCache[cacheKey]={capIn, capOn, kidsIn, kidsOn, sig});
+  return (ratioDayCache[cacheKey]={capIn, capOn, kidsIn, kidsOn, staffN, sig});
 }
 // Fewest open places at any moment in [start, start+duration) — in person, or online.
 function ratioSeatsOpen(dateKey, start, duration, online, includeHeld){
@@ -6086,6 +6088,81 @@ function ratioSeatsOpen(dateKey, start, duration, online, includeHeld){
   return min===Infinity? 0 : Math.max(0, min);
 }
 function ratioHasRoom(dateKey, start, duration, online){ return ratioSeatsOpen(dateKey, start, duration, online)>0; }
+
+/* ---------- Under-ratio alerts (Dec 2026) ---------- */
+// Per Allie: "if enough students have cancelled a session to bring us under ratio we automatically get
+// an email sent out to the centre, and a notification at the top of the front desk view" — "under
+// ratio" = one instructor spare: at some moment the kids still booked in person would fit with one
+// fewer instructor on shift, AND they wouldn't have without that day's cancellations (so a normally
+// quiet hour never alerts on its own). Watches today and the next 6 days ("Next 7 days"), skipping
+// closed days, weekends and summer hours; only stretches of UNDER_RATIO_MIN_MINUTES or more count, and
+// today's are only shown until they've passed. Worked out room by room where a centre has several.
+var UNDER_RATIO_DAYS=7, UNDER_RATIO_MIN_MINUTES=30;
+function cancelledKidsByStep(dateKey){
+  const n=ratioIdx(24*60), arr=new Array(n).fill(0);
+  sessionsOnDate(dateKey).forEach(function(s){
+    if(s.status!=='cancelled' || s.online) return;
+    for(let i=ratioIdx(s.start); i<ratioIdx(s.start+s.duration) && i<n; i++) arr[i]++;
+  });
+  return arr;
+}
+function underRatioWindowsHere(){
+  const out=[], now=simNow(), todayKey=toKey(now), nowMin=nowMinutesOfDay();
+  for(let d=0; d<UNDER_RATIO_DAYS; d++){
+    const date=addDays(now, d), dateKey=toKey(date), wd=date.getDay();
+    if(wd===0 || wd===6 || isClosedDate(date) || termBreakOn(date)) continue;
+    const r=ratioDay(dateKey, false), canc=cancelledKidsByStep(dateKey);
+    let run=null;
+    const close=function(){
+      if(run && (run.end-run.start)>=UNDER_RATIO_MIN_MINUTES) out.push(run);
+      run=null;
+    };
+    for(let i=0; i<r.capIn.length; i++){
+      const t=i*RATIO_STEP;
+      const past = dateKey===todayKey && t+RATIO_STEP<=nowMin;
+      const oneLess=r.capIn[i]-locationRatio();
+      const spare = !past && r.staffN[i]>=2 && r.kidsIn[i]<=oneLess && (r.kidsIn[i]+canc[i])>oneLess;
+      if(spare){
+        if(!run) run={dateKey:dateKey, start:t, end:t, staff:0, kids:0, location:currentLocation};
+        run.end=t+RATIO_STEP; run.staff=Math.max(run.staff, r.staffN[i]); run.kids=Math.max(run.kids, r.kidsIn[i]);
+      } else close();
+    }
+    close();
+  }
+  return out;
+}
+function underRatioWindows(){
+  if(!LOCATIONS) return underRatioWindowsHere();
+  let all=[];
+  LOCATIONS.forEach(function(l){ all=all.concat(withLocation(l.id, underRatioWindowsHere)); });
+  return all;
+}
+function underRatioText(w){
+  return fmtShort(new Date(w.dateKey))+', '+minToLabel(w.start)+'–'+minToLabel(w.end)
+    +(LOCATIONS? ' ('+locationName(w.location)+')' : '')
+    +': '+w.staff+' instructors on, at most '+w.kids+' kid'+(w.kids===1?'':'s')+' booked — one instructor spare';
+}
+function renderUnderRatioBanner(){
+  const ws=underRatioWindows();
+  if(!ws.length) return '';
+  return '<div class="banner danger" style="display:block"><b>⚠️ Under ratio after cancellations</b> — fewer kids are booked than the instructors on shift need:'
+    +'<ul style="margin:6px 0 0 18px;padding:0">'+ws.map(function(w){ return '<li>'+escapeHtml(underRatioText(w))+'</li>'; }).join('')+'</ul></div>';
+}
+// Emails the centre once per new stretch (the server keeps a list of what's been sent, so several
+// front desk screens open at once still only send one). Runs from front desk's own screen — checked at
+// most once a minute while it's open — since cancellations from parents arrive there live.
+var underRatioSent={}, underRatioLastCheck=0;
+function checkUnderRatioAlerts(){
+  if(!supabaseClient || !currentUser || currentUser.role!=='staff') return;
+  const nowMs=Date.now();
+  if(nowMs-underRatioLastCheck<60000) return;
+  underRatioLastCheck=nowMs;
+  const fresh=underRatioWindows().map(function(w){ return {key:[w.location, w.dateKey, w.start, w.end].join('|'), text:underRatioText(w)}; })
+    .filter(function(a){ return !underRatioSent[a.key]; });
+  if(!fresh.length) return;
+  fresh.forEach(function(a){ underRatioSent[a.key]=true; });
+  supabaseClient.functions.invoke('send-under-ratio-alert', {body:{alerts:fresh}}).catch(function(){});
+}
 
 function openSeatsAt(dateKey, weekday, blockStart, year, blockLen){
   let staffed=0;
@@ -7602,6 +7679,7 @@ function render(){
   // Room tabs (Locations) sit at the bottom of the page (Dec 2026, per Allie: "put ESMS at the bottom, not the top").
   app.innerHTML = sectionWords(renderTop() + renderTabs() + installPromptHtml() + pushPromptHtml() + renderRole() + locationTabsHtml() + (state.toast? '<div class="toast">'+state.toast+'</div>':'') + renderFooter() + (currentUser? appHelpModalHtml() : ''));
   notePerf(performance.now()-perfStart);
+  if(currentUser && currentUser.role==='staff') setTimeout(checkUnderRatioAlerts, 0); // under-ratio email (throttled)
   // …but a different page starts at the top (Dec 2026, per Allie: "when i load a page on the site its
   // scrolling me automatically again") — keeping the old position made a newly opened tab land
   // partway down, wherever the last tab had been scrolled to.
@@ -9297,6 +9375,7 @@ function renderStaff(){
   let html=renderFrontTabsBar(tab);
 
   if(tab==='today'){
+    html+=renderUnderRatioBanner(); // cancellations leaving an instructor spare (Dec 2026)
     html+=renderFirstDayPanel();
     html+=renderCheckInSearchPanel();
     html+=renderCoverageRequestsPanel();
