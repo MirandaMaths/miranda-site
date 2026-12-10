@@ -493,7 +493,7 @@ function locationTabsHtml(){
   const role=currentUser? currentUser.role : state.role;
   if(role!=='staff') return '';
   const cur=state.location||'main';
-  return '<div class="tabs" style="margin-bottom:6px">'+LOCATIONS.map(function(l){
+  return '<div class="tabs" style="margin-top:14px">'+LOCATIONS.map(function(l){
     return '<button class="tab'+(l.id===cur?' active':'')+'" onclick="setFrontLocation(\''+l.id+'\')">📍 '+escapeHtml(l.name)+'</button>';
   }).join('')+'</div>';
 }
@@ -7599,7 +7599,8 @@ function render(){
   applyRoleScope(); // which room (Locations, Dec 2026) — before anything is worked out
   clearRatioCache();
   const perfStart=performance.now();
-  app.innerHTML = sectionWords(renderTop() + renderTabs() + locationTabsHtml() + installPromptHtml() + pushPromptHtml() + renderRole() + (state.toast? '<div class="toast">'+state.toast+'</div>':'') + renderFooter() + (currentUser? appHelpModalHtml() : ''));
+  // Room tabs (Locations) sit at the bottom of the page (Dec 2026, per Allie: "put ESMS at the bottom, not the top").
+  app.innerHTML = sectionWords(renderTop() + renderTabs() + installPromptHtml() + pushPromptHtml() + renderRole() + locationTabsHtml() + (state.toast? '<div class="toast">'+state.toast+'</div>':'') + renderFooter() + (currentUser? appHelpModalHtml() : ''));
   notePerf(performance.now()-perfStart);
   // …but a different page starts at the top (Dec 2026, per Allie: "when i load a page on the site its
   // scrolling me automatically again") — keeping the old position made a newly opened tab land
