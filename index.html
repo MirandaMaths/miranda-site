@@ -396,12 +396,32 @@ var CENTRES = {
     siteUrl:'https://fd-scheduling.vercel.app/' },
   miranda:  { name:'Miranda Maths Learning Centre', short:'Miranda', email:'miranda@mathnasium.com.au',
     supabaseUrl:'https://ssybgdpjqgrbqirwqsup.supabase.co', supabaseKey:'sb_publishable_kTAjEDS0oHMGsdJ1g9-t7w_9i4vcty7',
-    siteUrl:'https://miranda-site-sand.vercel.app/' }
+    siteUrl:'https://miranda-site-sand.vercel.app/', sections:true }
 };
 var CENTRE_ID = (typeof window!=='undefined' && window.location && /miranda/i.test(window.location.hostname))? 'miranda' : 'fivedock';
 var CENTRE = CENTRES[CENTRE_ID];
 if(!CENTRE.siteUrl && typeof window!=='undefined' && window.location && /^https?:$/.test(window.location.protocol)) CENTRE.siteUrl = window.location.origin + '/';
 if(typeof document!=='undefined') document.title = CENTRE.name + ' — Scheduling';
+// Sections (Dec 2026, per Allie: "Miranda operates on Sections, not pods. And they can have up to two
+// instructors. the same instructor can be on more than one section"). A Section is a Pod underneath
+// (same tables, same fixed seat limit, parents still only see times, bookings still go by the
+// centre-wide 1:8 ratio) with three differences, all switched on by this flag:
+//   * a Section's shifts may overlap, so two instructors can work it at once (setPodBlockTime);
+//   * one instructor may be rostered on two Sections at the same time (saveAssignmentChange,
+//     availableSubsForCoverage) — the ratio counts them once (ratioDay keys on instructor id);
+//   * staff screens say "Section" instead of "Pod" (sectionWords, applied in render/confirm/alert).
+var SECTION_MODE = !!CENTRE.sections;
+function sectionWords(text){
+  if(!SECTION_MODE || text==null) return text;
+  return String(text).replace(/\bPod(s?)\b/g, 'Section$1').replace(/\bPOD(S?)\b/g, 'SECTION$1');
+}
+if(SECTION_MODE && typeof window!=='undefined'){
+  (function(){
+    const c=window.confirm, a=window.alert;
+    window.confirm=function(m){ return c.call(window, sectionWords(m)); };
+    window.alert=function(m){ return a.call(window, sectionWords(m)); };
+  })();
+}
 
 var SUPABASE_URL = CENTRE.supabaseUrl;
 var SUPABASE_ANON_KEY = CENTRE.supabaseKey;
@@ -5635,12 +5655,18 @@ function clearDayOverride(podId, dateKey){
 function addPodShiftBlock(podId, weekday){
   const blocks=podBlocksForDay(podId, weekday);
   const lastEnd = blocks.length? blocks[blocks.length-1].end : CENTER_OPEN;
-  const block={id:newId()||('blk'+(nextBlockId++)), start:Math.min(lastEnd, CENTER_CLOSE-START_STEP), end:Math.min(lastEnd+60, CENTER_CLOSE), closesLate:false, assignments:[], oneOffCoverage:[]};
+  let block={id:newId()||('blk'+(nextBlockId++)), start:Math.min(lastEnd, CENTER_CLOSE-START_STEP), end:Math.min(lastEnd+60, CENTER_CLOSE), closesLate:false, assignments:[], oneOffCoverage:[]};
+  // A Section's extra shift is usually a second instructor for the same hours, so start it as a copy
+  // of the last one's times (front desk can still change them).
+  if(SECTION_MODE && blocks.length){
+    const last=blocks[blocks.length-1];
+    block.start=last.start; block.end=last.end; block.closesLate=!!last.closesLate;
+  }
   if(!podSchedule[podId]) podSchedule[podId]={};
   if(!podSchedule[podId][weekday]) podSchedule[podId][weekday]=[];
   podSchedule[podId][weekday].push(block);
   dbWrite('adding a shift block', function(){ return supabaseClient.from('pod_shift_blocks').insert({
-    id:block.id, pod_id:podId, weekday:weekday, start_min:block.start, end_min:block.end, closes_late:false
+    id:block.id, pod_id:podId, weekday:weekday, start_min:block.start, end_min:block.end, closes_late:!!block.closesLate
   }); });
   state.podAssignForm.drafts[block.id]={instructorId:'', effectiveFrom:toKey(simNow())};
   state.podAssignForm.error='';
@@ -5677,7 +5703,8 @@ function setPodBlockTime(podId, weekday, blockId, field, value){
     else block.start=Math.max(EARLY_SHIFT_OPEN, block.end-START_STEP);
   }
   const sorted=blocks.slice().sort(function(a,b){ return a.start-b.start; });
-  for(let i=1;i<sorted.length;i++){
+  // Sections (SECTION_MODE) may have two instructors working at once, so their shifts can overlap.
+  for(let i=1;i<sorted.length && !SECTION_MODE;i++){
     if(sorted[i].start<sorted[i-1].end){
       state.podAssignForm.error='Shifts in the same Pod can\'t overlap each other.';
       render();
@@ -5723,8 +5750,20 @@ function saveAssignmentChange(podId, weekday, blockId){
   // would sail through if Pod A already has "X starts at Pod A from two weeks from now" sitting in
   // its assignment history — no clash today, but a real overlap the moment that future change takes
   // effect, since assignments never expire on their own. Whichever check trips first is reported.
+  // Sections (SECTION_MODE): one instructor may work two Sections at once, so other Sections never
+  // clash — but the same person twice in one Section at the same time makes no sense.
+  if(SECTION_MODE){
+    const twice=podBlocksForDay(podId, weekday).some(function(ob){
+      return ob.id!==block.id && ob.start<block.end && block.start<ob.end && blockInstructorOn(ob, effDate)===draft.instructorId;
+    });
+    if(twice){
+      f.error=findInstructor(draft.instructorId).name+' is already working '+findPod(podId).name+' at that time.';
+      render();
+      return;
+    }
+  }
   for(const otherPodId in podSchedule){
-    if(otherPodId===podId) continue;
+    if(otherPodId===podId || SECTION_MODE) continue;
     const overlappingBlocks=podBlocksForDay(otherPodId, weekday).filter(function(ob){
       return ob.start<block.end && block.start<ob.end;
     });
@@ -5765,7 +5804,7 @@ function saveAssignmentChange(podId, weekday, blockId){
   // clash check above only looks at regular shifts, so say so rather than double-book them silently.
   const coverClashes=[];
   for(const otherPodId in podSchedule){
-    if(otherPodId===podId) continue;
+    if(otherPodId===podId || SECTION_MODE) continue;
     podBlocksForDay(otherPodId, weekday).forEach(function(ob){
       if(!(ob.start<block.end && block.start<ob.end)) return;
       (ob.oneOffCoverage||[]).forEach(function(o){
@@ -7375,7 +7414,7 @@ function render(){
   // shows straight away in the Availability Lookup and parents' options (Oct 2026).
   clearRatioCache();
   const perfStart=performance.now();
-  app.innerHTML = renderTop() + renderTabs() + installPromptHtml() + pushPromptHtml() + renderRole() + (state.toast? '<div class="toast">'+state.toast+'</div>':'') + renderFooter() + (currentUser? appHelpModalHtml() : '');
+  app.innerHTML = sectionWords(renderTop() + renderTabs() + installPromptHtml() + pushPromptHtml() + renderRole() + (state.toast? '<div class="toast">'+state.toast+'</div>':'') + renderFooter() + (currentUser? appHelpModalHtml() : ''));
   notePerf(performance.now()-perfStart);
   // …but a different page starts at the top (Dec 2026, per Allie: "when i load a page on the site its
   // scrolling me automatically again") — keeping the old position made a newly opened tab land
@@ -7562,10 +7601,14 @@ function podCoverageSummary(podId, weekday, date){
   if(dayOv) return (dayOv.instructorId? findInstructor(dayOv.instructorId).name : 'Unassigned')+' '+rangeLabel(dayOv.start,dayOv.end-dayOv.start)+' · one-off';
   const blocks=podBlocksForDay(podId, weekday);
   if(blocks.length===0) return 'Unassigned';
-  return blocks.map(function(b){
+  // Back-to-back shifts read as a handoff (→); in a Section, shifts at the same time are two
+  // instructors working together (+).
+  const sorted=SECTION_MODE? blocks.slice().sort(function(a,b){ return a.start-b.start; }) : blocks;
+  return sorted.map(function(b, i){
     const instrId=blockInstructorOn(b, date);
-    return (instrId? findInstructor(instrId).name : 'Unassigned')+' '+blockRangeLabel(b);
-  }).join(' → ');
+    const sep = i===0? '' : (sorted[i].start<sorted[i-1].end? ' + ' : ' → ');
+    return sep+(instrId? findInstructor(instrId).name : 'Unassigned')+' '+blockRangeLabel(b);
+  }).join('');
 }
 
 // At-a-glance "who's covering what" — every Pod down the side, Mon-Fri across the top, for
@@ -7944,6 +7987,22 @@ function podInstructorLabel(podId, dayKey){
   else from = avail? minToLabel(avail.start) : (block? minToLabel(block.start) : '—');
   return {id: instrId, name: findInstructor(instrId).name, until: until, from: from};
 }
+// Sections (SECTION_MODE): the other instructor(s) working this Section alongside the one
+// podInstructorLabel() shows — those on now, or everyone rostered there that day if no one is yet.
+function podOtherInstructorsLabel(podId, dayKey, mainId){
+  if(!SECTION_MODE) return '';
+  const blocks=podShiftsOn(podId, new Date(dayKey));
+  const nowMin=nowMinutesOfDay();
+  const now=blocks.filter(function(b){ return nowMin>=b.start && nowMin<b.end; });
+  const seen={}; seen[mainId]=true;
+  return (now.length? now : blocks).filter(function(b){
+    if(!b.instructorId || seen[b.instructorId]) return false;
+    seen[b.instructorId]=true; return true;
+  }).map(function(b){
+    const n=findInstructor(b.instructorId);
+    return '<br><span class="small muted" style="white-space:nowrap">+ '+escapeHtml(n? n.name : '')+' '+minToLabel(b.start)+'–'+(b.closesLate? 'Close' : minToLabel(b.end))+'</span>';
+  }).join('');
+}
 // When an instructor's rostered day actually ends: the latest-ending shift block they're covering
 // on this date in any Pod (one-off coverage swaps included, via blockInstructorOn). null if they
 // aren't on any block that day.
@@ -8005,7 +8064,8 @@ function renderLiveOccupancyBoard(dayKey){
               ? '<a href="#" class="small" style="'+fit+'color:var(--muted);text-decoration:underline dotted" onclick="event.stopPropagation();openStaffPodMoveForm(\''+instr.id+'\',\''+g.podId+'\');return false;" title="Move '+escapeHtml(instr.name)+' to another Pod, today only">'+instr.name+'</a>'
               : '<span class="small muted" style="'+fit+'">'+instr.name+'</span>';
           })()
-          +'<br><span class="small" style="white-space:nowrap;color:var(--online);background:var(--online-bg);padding:1px 6px;border-radius:6px;display:inline-block;margin-top:2px">'+instr.from+'–'+instr.until+'</span>' : '')
+          +'<br><span class="small" style="white-space:nowrap;color:var(--online);background:var(--online-bg);padding:1px 6px;border-radius:6px;display:inline-block;margin-top:2px">'+instr.from+'–'+instr.until+'</span>'
+          +podOtherInstructorsLabel(g.podId, dayKey, instr.id) : '')
       +'</div>';
     }).join('');
     for(let seat=0; seat<maxCap; seat++){
@@ -9205,7 +9265,9 @@ function renderPodAssignModal(){
   const blocks=podBlocksForDay(f.podId, f.weekday);
   let html='<div class="overlay" onclick="if(event.target===this) closePodAssignForm()"><div class="modal">';
   html+='<h3>Assign '+pod.name+' — '+f.weekday+'</h3>';
-  html+='<p>Who runs this Pod on '+f.weekday+'s, and when. Add another shift to hand the Pod off to a different instructor partway through the day — or line up a replacement for an existing shift starting from a future date, without disturbing who\'s covering it until then.</p>';
+  html+= SECTION_MODE
+    ? '<p>Who runs this Section on '+f.weekday+'s, and when. Add another shift for a <b>second instructor</b> (it starts with the same hours — change them if they work different times), or to hand the Section to someone else later in the day. An instructor can also be on another Section at the same time. You can line up a replacement for a shift from a future date without disturbing who\'s covering it until then.</p>'
+    : '<p>Who runs this Pod on '+f.weekday+'s, and when. Add another shift to hand the Pod off to a different instructor partway through the day — or line up a replacement for an existing shift starting from a future date, without disturbing who\'s covering it until then.</p>';
   if(f.error) html+='<div class="banner danger">'+f.error+'</div>';
   if(blocks.length===0){ html+='<div class="empty-note">Unassigned — nobody covers this Pod on '+f.weekday+'s.</div>'; }
   blocks.forEach(function(b){
@@ -11625,6 +11687,7 @@ function availableSubsForCoverage(podId, weekday, block, date, excludeInstructor
   const qualifying=qualifyingInstructorsForBlock(weekday, block, date).filter(function(i){ return i.id!==excludeInstructorId; });
   return qualifying.filter(function(instr){
     for(const otherPodId in podSchedule){
+      if(SECTION_MODE && otherPodId!==podId) continue; // Sections: being on another Section at the same time is fine
       const clash=podBlocksForDay(otherPodId, weekday).some(function(ob){
         if(otherPodId===podId && ob.id===block.id) return false;
         return ob.start<block.end && block.start<ob.end && blockInstructorOn(ob, date)===instr.id;
@@ -11760,7 +11823,7 @@ function pendingCoverOffers(requestId){
 // only — front desk decides.
 function coverOfferClash(req, instructorId){
   const block=podBlocksForDay(req.podId, req.weekday).find(function(b){ return b.id===req.blockId; });
-  if(!block) return null;
+  if(!block || SECTION_MODE) return null; // Sections: working two at once is normal, nothing to flag
   for(const otherPodId in podSchedule){
     if(otherPodId===req.podId) continue;
     const hit=podShiftsOn(otherPodId, req.date).find(function(s){ return s.instructorId===instructorId && s.start<block.end && block.start<s.end; });
