@@ -6097,7 +6097,10 @@ function ratioHasRoom(dateKey, start, duration, online){ return ratioSeatsOpen(d
 // quiet hour never alerts on its own). Watches today and the next 6 days ("Next 7 days"), skipping
 // closed days, weekends and summer hours; only stretches of UNDER_RATIO_MIN_MINUTES or more count, and
 // today's are only shown until they've passed. Worked out room by room where a centre has several.
-var UNDER_RATIO_DAYS=7, UNDER_RATIO_MIN_MINUTES=30;
+// Dec 2026, per Allie: "maybe just let me know when we're over by 2 kids only" — alert as soon as the
+// kids booked are within UNDER_RATIO_SLACK of what one fewer instructor could take (moving a couple of
+// kids could then free someone up), not only once an instructor is fully spare.
+var UNDER_RATIO_DAYS=7, UNDER_RATIO_MIN_MINUTES=30, UNDER_RATIO_SLACK=2;
 function cancelledKidsByStep(dateKey){
   const n=ratioIdx(24*60), arr=new Array(n).fill(0);
   sessionsOnDate(dateKey).forEach(function(s){
@@ -6120,11 +6123,13 @@ function underRatioWindowsHere(){
     for(let i=0; i<r.capIn.length; i++){
       const t=i*RATIO_STEP;
       const past = dateKey===todayKey && t+RATIO_STEP<=nowMin;
-      const oneLess=r.capIn[i]-locationRatio();
-      const spare = !past && r.staffN[i]>=2 && r.kidsIn[i]<=oneLess && (r.kidsIn[i]+canc[i])>oneLess;
+      const oneLess=r.capIn[i]-locationRatio(); // what one fewer instructor could take
+      const limit=oneLess+UNDER_RATIO_SLACK;
+      const spare = !past && r.staffN[i]>=2 && r.kidsIn[i]<=limit && (r.kidsIn[i]+canc[i])>limit;
       if(spare){
-        if(!run) run={dateKey:dateKey, start:t, end:t, staff:0, kids:0, location:currentLocation};
+        if(!run) run={dateKey:dateKey, start:t, end:t, staff:0, kids:0, over:-Infinity, location:currentLocation};
         run.end=t+RATIO_STEP; run.staff=Math.max(run.staff, r.staffN[i]); run.kids=Math.max(run.kids, r.kidsIn[i]);
+        run.over=Math.max(run.over, r.kidsIn[i]-oneLess); // kids more than one fewer instructor could take
       } else close();
     }
     close();
@@ -6140,12 +6145,13 @@ function underRatioWindows(){
 function underRatioText(w){
   return fmtShort(new Date(w.dateKey))+', '+minToLabel(w.start)+'–'+minToLabel(w.end)
     +(LOCATIONS? ' ('+locationName(w.location)+')' : '')
-    +': '+w.staff+' instructors on, at most '+w.kids+' kid'+(w.kids===1?'':'s')+' booked — one instructor spare';
+    +': '+w.staff+' instructors on, at most '+w.kids+' kid'+(w.kids===1?'':'s')+' booked — '
+    +(w.over<=0? 'one instructor spare' : 'only '+w.over+' kid'+(w.over===1?'':'s')+' over what one fewer instructor could take');
 }
 function renderUnderRatioBanner(){
   const ws=underRatioWindows();
   if(!ws.length) return '';
-  return '<div class="banner danger" style="display:block"><b>⚠️ Under ratio after cancellations</b> — fewer kids are booked than the instructors on shift need:'
+  return '<div class="banner danger" style="display:block"><b>⚠️ Under ratio after cancellations</b> — at these times one instructor is spare, or would be if 1–2 kids moved:'
     +'<ul style="margin:6px 0 0 18px;padding:0">'+ws.map(function(w){ return '<li>'+escapeHtml(underRatioText(w))+'</li>'; }).join('')+'</ul></div>';
 }
 // Emails the centre once per new stretch (the server keeps a list of what's been sent, so several
