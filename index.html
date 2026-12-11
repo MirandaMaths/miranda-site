@@ -1053,6 +1053,9 @@ function cancelSessionsOnClosedDate(date){
   affected.forEach(function(sess){
     sess.status='cancelled';
     dbWrite('cancelling a session for a centre closure', function(){ return supabaseClient.from('sessions').update({status:'cancelled'}).eq('id', sess.id); });
+    // A regular term-time session in a month that hasn't started yet: its make-up comes on the 1st of
+    // that month instead (awardDueClosureCredits). A make-up or one-off booking gets its credit back now.
+    if(sess.recurring && !sess.termBreak && !closureCreditDue(sess.date)) return;
     const issued=sess.date, expiry=addMonths(issued,3);
     const c={id:newId()||('c'+(nextCreditId++)), studentId:sess.studentId, issuedDate:issued, expiryDate:expiry, status:'available', redeemedSessionId:null, warningSent:false, source:'closure', note:'', minutes:sessionBaseMinutes(sess), minutesUsed:0};
     credits.push(c);
@@ -3919,11 +3922,17 @@ function resolveStandingLocation(studentId, weekday, dateKey, date, start, durat
 // valid 3 months from the holiday, noted with the holiday's name. Front desk only (parents can't
 // write credits), once per child/date/time — the id is worked out from those, so it never repeats.
 // Summer days are handled by the summer booking itself (issueSummerHolidayCredit).
+// Dec 2026, per Allie: "can they be awarded to the parents for the month on the first of the month?"
+// — so a closure's make-up appears on the 1st of the month the closed day is in (not ~6 weeks ahead as
+// the weekly booking reaches it). Still dated and valid 3 months from the closed day itself.
+function closureCreditDue(date){ return toKey(simNow()) >= toKey(date).slice(0,8)+'01'; }
 function awardRoutineHolidayCredit(student, date, weekday){
   if(!actingAsFrontDesk() || student.heldUntil) return;
   if(termBreakOn(date) || isStudentOnHold(student.id, date)) return;
+  if(!closureCreditDue(date)) return; // comes on the 1st of that month
   const dateKey=toKey(date);
-  if(sessionsOnDate(dateKey).some(function(s){ return s.studentId===student.id; })) return; // already booked then cancelled by the closure — credited there
+  if(student.startDate && dateKey < toKey(student.startDate)) return; // not started yet
+  if(credits.some(function(c){ return c.studentId===student.id && SEATING_CREDIT_SOURCES.indexOf(c.source)>=0 && toKey(c.issuedDate)===dateKey; })) return; // already credited for this day (cancelled by the closure, or by the family before it)
   const plan=studentPlanOn(student.id, date);
   (plan.recurring||[]).filter(function(r){ return r.weekday===weekday; }).forEach(function(slot){
     const id=stableUuid('routine-holiday|'+student.id+'|'+dateKey+'|'+slot.start);
@@ -4067,7 +4076,24 @@ function generateRecurringSessionsHere(student, weeksAhead, deferredSessions, on
   }
   return created;
 }
+// On (or after) the 1st of a month, every closed term-time day in that month gives each child whose
+// regular day it is their make-up credit — run on front desk sign-in, the 3-minute refresh and every
+// rebooking, so it doesn't depend on the weekly booking happening to reach that day. Safe to repeat.
+function awardDueClosureCredits(){
+  if(!actingAsFrontDesk()) return;
+  const now=simNow();
+  for(let d=new Date(now.getFullYear(), now.getMonth(), 1); d.getMonth()===now.getMonth(); d=addDays(d,1)){
+    const weekday=WEEKDAY_KEYS[(d.getDay()+6)%7];
+    if(!weekday || !isClosedDate(d) || termBreakOn(d)) continue;
+    const day=new Date(toKey(d));
+    (allStudents||students).forEach(function(s){
+      if(s.stoppedFrom && toKey(s.stoppedFrom)<=toKey(day)) return;
+      awardRoutineHolidayCredit(s, day, weekday);
+    });
+  }
+}
 function regenerateAllRecurring(){
+  awardDueClosureCredits();
   let total=0;
   // Every room's children, each in their own room (generateRecurringSessions scopes itself) — Locations.
   (allStudents||students).slice().forEach(function(s){ total+=generateRecurringSessions(s, HORIZON_WEEKS); });
@@ -13537,7 +13563,11 @@ function renderParentCredit(c, student){
   if(st==='available' || st==='soon'){
     // Minutes (Oct 2026, +30 top-ups): what this credit is worth and what's left of it.
     const left=creditMinutesLeft(c), total=creditTotalMinutes(c);
-    html+='<div class="row"><div><b>Make-up credit available — '+(creditPartlyUsed(c)? left+' of '+total+' min left' : total+' min')+'</b><div class="small muted">From missed session on '+fmtShort(c.issuedDate)+'</div></div>'
+    // A credit dated on a closed day says so (Dec 2026: a parent read "From missed session on 25 Dec"
+    // as a session booked on Christmas Day).
+    const closedOn=closedDayFor(c.issuedDate);
+    const fromLine=closedOn? 'Centre closed '+fmtShort(c.issuedDate)+' ('+escapeHtml(closedOn.label)+') — no session that day' : 'From missed session on '+fmtShort(c.issuedDate);
+    html+='<div class="row"><div><b>Make-up credit available — '+(creditPartlyUsed(c)? left+' of '+total+' min left' : total+' min')+'</b><div class="small muted">'+fromLine+'</div></div>'
       + (st==='soon'? '<span class="badge soon">Expires '+fmtShort(c.expiryDate)+'</span>' : '<span class="badge available">Expires '+fmtShort(c.expiryDate)+'</span>') +'</div>';
     if(st==='soon') html+='<div class="banner warn">⏰ Only '+daysUntil(now,c.expiryDate)+' day(s) left to use this credit before it expires.</div>';
     if(creditPartlyUsed(c)){
@@ -14118,7 +14148,7 @@ function afterLogin(){
         if(!liveSyncStarted){
           liveSyncStarted=true;
           setInterval(function(){
-            loadAllData().then(function(){ applyPromotions(); applyPlanChanges(); convertUnusedSummerSessions(); autoCheckOutPastClose(); return loadLoginStatuses(); }).then(renderUnlessEditing)
+            loadAllData().then(function(){ applyPromotions(); applyPlanChanges(); convertUnusedSummerSessions(); awardDueClosureCredits(); autoCheckOutPastClose(); return loadLoginStatuses(); }).then(renderUnlessEditing)
               .catch(function(err){ console.error('Heartbeat refresh failed', err); });
           }, 180000);
           subscribeToLiveUpdates();
