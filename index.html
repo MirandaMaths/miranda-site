@@ -1146,6 +1146,7 @@ function termBreakShiftOn(tb, podId, date){
   const instructorId=termBreakCoverageFor(tb, podId, weekday);
   if(!instructorId) return null;
   const dk=toKey(date);
+  if(instructorAwayOn(instructorId, dk)) return null; // away (Dec 2026)
   const day=(tb.shiftDays||[]).find(function(d){ return d.podId===podId && d.dateKey===dk; });
   if(day) return {instructorId:instructorId, start:day.start, end:day.end, source:'day'};
   const wk=tb.coverageTimes && tb.coverageTimes[podId] && tb.coverageTimes[podId][weekday];
@@ -1241,7 +1242,7 @@ function termBreakPickBestPod(termBreak, weekday, dateKey, start, duration){
   for(let i=0;i<order.length;i++){
     const podId=order[i].id;
     const instructorId=termBreakCoverageFor(termBreak, podId, weekday);
-    if(!instructorId) continue;
+    if(!instructorId || instructorAwayOn(instructorId, dateKey)) continue; // away (Dec 2026)
     if(podCapacityBlocked(podId, dateKey, {start, duration})) continue;
     return {podId:podId, instructorId:instructorId};
   }
@@ -1254,7 +1255,8 @@ function termBreakOpenSeatsAt(termBreak, weekday, dateKey, blockStart, blockLen)
   let seats=0, staffed=0;
   const blockEnd=blockStart+blockLen;
   pods.forEach(function(pod){
-    if(!termBreakCoverageFor(termBreak, pod.id, weekday)) return;
+    const who=termBreakCoverageFor(termBreak, pod.id, weekday);
+    if(!who || instructorAwayOn(who, dateKey)) return; // away (Dec 2026)
     staffed++;
     const peak=peakInWindow(pod.id, dateKey, blockStart, blockEnd);
     seats += Math.max(0, podCapacity(pod.id)-peak);
@@ -1992,7 +1994,107 @@ function blockInstructorOn(block, date){
   // dated assignment history applies for every other date, untouched.
   const oneOff=(block.oneOffCoverage||[]).find(function(o){ return toKey(o.date)===dateKey; });
   if(oneOff) return oneOff.instructorId;
-  return blockInstructorOngoing(block, date);
+  const who=blockInstructorOngoing(block, date);
+  if(who && instructorAwayOn(who, dateKey)) return null; // away (Dec 2026) — nobody on until cover is found
+  return who;
+}
+/* ---------- Instructor away periods (Dec 2026) ---------- */
+// Per Allie: "I want to be able to set 'away' periods for our staff" — a date range an instructor is
+// away. They count as not there (blockInstructorOn, the summer roster, availability, the ratio, the
+// daily email), and each of their regular shifts in the range is flagged as needing cover (a quiet
+// coverage request — no emails to other instructors, since a long trip makes dozens) so front desk
+// can line up a replacement. Instructors add their own; front desk manages anyone's.
+var AWAY_NOTE_PREFIX='Away';
+function instructorAwayOn(instructorId, dateKey){
+  const instr=findInstructor(instructorId);
+  return !!(instr && (instr.away||[]).some(function(a){ return a.start<=dateKey && dateKey<=a.end; }));
+}
+function upcomingAways(instr){
+  const today=toKey(simNow());
+  return (instr.away||[]).filter(function(a){ return a.end>=today; }).sort(function(a,b){ return a.start.localeCompare(b.start); });
+}
+function awayLabel(a){ return fmtShort(new Date(a.start))+(a.end!==a.start? ' – '+fmtShort(new Date(a.end)) : '')+(a.note? ' ('+a.note+')' : ''); }
+// Flags each regular shift the instructor is rostered on between the dates (from today) as needing cover.
+function flagAwayShiftsForCover(instr, a){
+  let made=0;
+  const startKey = a.start>toKey(simNow())? a.start : toKey(simNow());
+  const rows=[];
+  for(let k=startKey; k<=a.end; k=toKey(addDays(new Date(k),1))){
+    const date=new Date(k), wd=WEEKDAY_KEYS[(date.getDay()+6)%7];
+    if(!wd || date.getDay()===0 || date.getDay()===6 || isClosedDate(date) || termBreakOn(date)) continue;
+    (allPods||pods).forEach(function(pod){
+      podBlocksForDay(pod.id, wd).forEach(function(b){
+        if(blockInstructorOngoing(b, date)!==instr.id) return;
+        if((b.oneOffCoverage||[]).some(function(o){ return toKey(o.date)===k; })) return; // already covered that day
+        if(coverageRequests.some(function(r){ return r.blockId===b.id && toKey(r.date)===k && r.status==='open'; })) return;
+        const req={id:newId()||('cov'+(nextCoverageId++)), podId:pod.id, weekday:wd, blockId:b.id, date:new Date(k), requestedBy:instr.id,
+          note:AWAY_NOTE_PREFIX+(a.note? ': '+a.note : ''), status:'open', filledBy:null, notifiedInstructorIds:[], managerNotified:false};
+        coverageRequests.push(req);
+        rows.push({id:req.id, pod_id:req.podId, block_id:req.blockId, weekday:req.weekday, the_date:k, requested_by:req.requestedBy, note:req.note, status:'open', filled_by:null, manager_notified:false});
+        made++;
+      });
+    });
+  }
+  if(rows.length) dbWrite('flagging an away instructor\'s shifts for cover', function(){ return supabaseClient.from('coverage_requests').insert(rows); });
+  return made;
+}
+function openAwayForm(instructorId){
+  const today=toKey(simNow());
+  state.awayForm={instructorId:instructorId, start:today, end:today, note:'', error:''};
+  render();
+}
+function closeAwayForm(){ state.awayForm=null; render(); }
+function setAwayField(field, value){ state.awayForm[field]=value; state.awayForm.error=''; render(); }
+function saveAway(){
+  const f=state.awayForm, instr=findInstructor(f.instructorId);
+  if(!f.start || !f.end){ f.error='Choose the first and last day away.'; render(); return; }
+  if(f.end<f.start){ f.error='The last day can\'t be before the first.'; render(); return; }
+  if(f.end<toKey(simNow())){ f.error='That\'s already in the past.'; render(); return; }
+  const a={id:newId()||('away'+Date.now()), start:f.start, end:f.end, note:(f.note||'').trim()};
+  instr.away=(instr.away||[]).concat([a]);
+  dbWrite('adding an away period', function(){ return supabaseClient.from('instructor_away').insert({id:a.id, instructor_id:instr.id, start_date:a.start, end_date:a.end, note:a.note}); });
+  const made=flagAwayShiftsForCover(instr, a);
+  regenerateAllRecurring();
+  state.awayForm=null;
+  toast(instr.name+' is away '+awayLabel(a)+'.'+(made? ' '+made+' shift'+(made===1?'':'s')+' flagged as needing cover.' : ''), made? 7000 : undefined);
+  render();
+}
+function removeAway(instructorId, awayId){
+  const instr=findInstructor(instructorId);
+  const a=(instr.away||[]).find(function(x){ return x.id===awayId; });
+  if(!a || !confirm('Remove '+instr.name+'\'s away period ('+awayLabel(a)+')? Any of their shifts still waiting for cover in that time go back to them.')) return;
+  instr.away=instr.away.filter(function(x){ return x.id!==awayId; });
+  dbWrite('removing an away period', function(){ return supabaseClient.from('instructor_away').delete().eq('id', awayId); });
+  // Their still-open "away" cover requests in that time are no longer needed.
+  coverageRequests.filter(function(r){
+    const k=toKey(r.date);
+    return r.status==='open' && r.requestedBy===instructorId && k>=a.start && k<=a.end && String(r.note||'').indexOf(AWAY_NOTE_PREFIX)===0;
+  }).forEach(function(r){ cancelCoverageRequest(r.id); });
+  regenerateAllRecurring();
+  render();
+}
+function awayListHtml(instr){
+  const list=upcomingAways(instr);
+  if(!list.length) return '<p class="small muted">No away dates coming up.</p>';
+  return '<ul style="margin:4px 0 8px 18px;padding:0">'+list.map(function(a){
+    return '<li>'+escapeHtml(awayLabel(a))+' <button class="btn sm ghost" onclick="removeAway(\''+instr.id+'\',\''+a.id+'\')">Remove</button></li>';
+  }).join('')+'</ul>';
+}
+function renderAwayModal(){
+  const f=state.awayForm;
+  if(!f) return '';
+  const instr=findInstructor(f.instructorId);
+  let html='<div class="overlay" onclick="if(event.target===this) closeAwayForm()"><div class="modal">';
+  html+='<h3>Away dates — '+escapeHtml(instr.name)+'</h3>';
+  html+=awayListHtml(instr);
+  html+='<div class="row2"><div><label>First day away</label><input type="date" value="'+f.start+'" min="'+toKey(simNow())+'" onchange="setAwayField(\'start\', this.value)"/></div>'
+    +'<div><label>Last day away</label><input type="date" value="'+f.end+'" min="'+(f.start||toKey(simNow()))+'" onchange="setAwayField(\'end\', this.value)"/></div></div>';
+  html+='<label>Note (optional)</label><input type="text" value="'+escapeHtml(f.note)+'" placeholder="e.g. Holiday" oninput="state.awayForm.note=this.value"/>';
+  html+='<p class="small muted">Their shifts on those days are flagged as needing cover, and they\'re counted as not there.</p>';
+  if(f.error) html+='<div class="banner danger">'+f.error+'</div>';
+  html+='<div style="display:flex;gap:8px;margin-top:14px;justify-content:flex-end"><button class="btn ghost" onclick="closeAwayForm()">Close</button><button class="btn primary" onclick="saveAway()">Add away dates</button></div>';
+  html+='</div></div>';
+  return html;
 }
 // Same resolution as blockInstructorOn(), minus the same-day swap check — "who's ROSTERED onto this
 // block," ignoring any one-off exception in effect for this particular date. Used by the static
@@ -2015,6 +2117,7 @@ function qualifyingInstructorsForBlock(weekday, block, date){
   const dateKey=toKey(date);
   return instructors.filter(function(instr){
     if(instr.active===false) return false; // deactivated instructors are never offered for a new shift/coverage
+    if(instructorAwayOn(instr.id, dateKey)) return false; // away that day (Dec 2026)
     const oneOff=instr.oneOffs.find(function(o){ return toKey(o.date)===dateKey; });
     if(oneOff) return !oneOff.off && block.start>=oneOff.start && block.end<=oneOff.end;
     const candidates=instr.availRules.filter(function(r){ return r.weekday===weekday && toKey(r.effectiveFrom)<=dateKey; });
@@ -2633,6 +2736,7 @@ function sameYearCount(podId, dateKey, start, duration, year){
 function instructorAvailabilityOn(instructorId, date){
   const instr=findInstructor(instructorId);
   const dateKey=toKey(date);
+  if(instructorAwayOn(instructorId, dateKey)) return null; // away (Dec 2026)
   const oneOff=instr.oneOffs.find(function(o){ return toKey(o.date)===dateKey; });
   if(oneOff) return oneOff.off? null : {start:oneOff.start, end:oneOff.end};
   const weekday=WEEKDAY_KEYS[(date.getDay()+6)%7];
@@ -10362,9 +10466,11 @@ function renderInstructorsPanel(){
     const loginCell = loginStatusCellHtml(instr.authUserId,
       '<button class="btn sm ghost" onclick="inviteLogin(\''+instr.email+'\',\'instructor\',\''+instr.id+'\',\''+instr.name.replace(/'/g,"\\'")+'\')">Invite login</button>',
       resendInviteButtonHtml(instr.email, 'instructor', instr.id, instr.name));
-    html+='<tr'+(inactive?' style="opacity:.55"':'')+'><td>'+instr.name+(inactive?' <span class="small muted">(inactive)</span>':'')+'</td><td class="small">'+instr.email+'</td><td>'+yearLabel(instr.yearMin)+'–'+yearLabel(instr.yearMax)+'</td><td class="small">'+availSummary+'</td><td class="small">'+shiftSummary+'</td>'
+    const aways=upcomingAways(instr); // away periods (Dec 2026)
+    html+='<tr'+(inactive?' style="opacity:.55"':'')+'><td>'+instr.name+(inactive?' <span class="small muted">(inactive)</span>':'')
+      +(aways.length? '<br><span class="badge soon" title="Away dates">✈︎ Away '+escapeHtml(aways.map(awayLabel).join('; '))+'</span>' : '')+'</td><td class="small">'+instr.email+'</td><td>'+yearLabel(instr.yearMin)+'–'+yearLabel(instr.yearMax)+'</td><td class="small">'+availSummary+'</td><td class="small">'+shiftSummary+'</td>'
       +'<td>'+loginCell+'</td>'
-      +'<td><button class="btn sm ghost" onclick="openEditInstructorForm(\''+instr.id+'\')">Edit details</button> <button class="btn sm ghost" onclick="openStaffAvailManager(\''+instr.id+'\')">Adjust availability</button> '
+      +'<td><button class="btn sm ghost" onclick="openEditInstructorForm(\''+instr.id+'\')">Edit details</button> <button class="btn sm ghost" onclick="openStaffAvailManager(\''+instr.id+'\')">Adjust availability</button> <button class="btn sm ghost" onclick="openAwayForm(\''+instr.id+'\')">Away</button> '
       +(inactive
         ? '<button class="btn sm ghost" onclick="reactivateInstructor(\''+instr.id+'\')">Reactivate</button>'
         : '<button class="btn sm ghost" onclick="deactivateInstructor(\''+instr.id+'\')">Deactivate</button>')
@@ -10374,6 +10480,7 @@ function renderInstructorsPanel(){
   html+=renderNewInstructorModal();
   html+=renderEditInstructorModal();
   html+=renderStaffAvailManagerModal();
+  html+=renderAwayModal();
   return html;
 }
 /* ---------- standalone parent accounts (usually created inline via new-student enrollment;
@@ -12279,8 +12386,13 @@ function renderInstructor(){
   if(tab==='summer') return html+renderInstructorSummerTab(instr);
   if(tab==='availability'){
     html+=renderAvailabilityManager(instr, 'My availability', 'Your usual weekly hours. Use an ongoing change for something that applies from a date onwards, or a one-off change for a single day.');
+    // Away dates (Dec 2026) — a holiday or any stretch of days off.
+    html+='<div class="card"><div class="card-head"><h2>Away dates</h2><button class="btn sm primary" onclick="openAwayForm(\''+instr.id+'\')">+ Add away dates</button></div>'
+      +'<p class="small muted">Going on holiday or away for a few days? Add the dates — your shifts then are flagged so front desk can find cover.</p>'
+      +awayListHtml(instr)+'</div>';
     html+=renderAvailRuleModal();
     html+=renderOneOffModal();
+    html+=renderAwayModal();
     return html;
   }
 
@@ -13870,7 +13982,7 @@ function renderBroadcastModal(){
 // parent — was pulling the ENTIRE database on every write from ANYONE, plus again on an
 // unconditional 30s timer, compounding hard across concurrently-open tabs and growing history).
 var DATA_GROUP_TABLES={
-  instructors:['instructors','instructor_avail_rules','instructor_one_offs'],
+  instructors:['instructors','instructor_avail_rules','instructor_one_offs','instructor_away'],
   pods:['pods','pod_shift_blocks','pod_shift_assignments','pod_shift_one_off_coverage'],
   podDayOverrides:['pod_day_overrides','pod_floor_assignments'],
   students:['students','student_recurring_slots','student_holds','student_pod_assignments','student_plan_changes','student_plan_change_recurring','student_guardians'],
@@ -14096,8 +14208,9 @@ function fetchInstructorsGroup(){
     fetchTablePaginated('instructors','id,name,email,year_min,year_max,auth_user_id,active,pack_up_custom_colors,combined_cap_override'),
     fetchTablePaginated('instructor_avail_rules','instructor_id,weekday,effective_from,off,start_min,end_min'),
     fetchTablePaginated('instructor_one_offs','instructor_id,the_date,off,start_min,end_min'),
+    fetchTablePaginated('instructor_away','id,instructor_id,start_date,end_date,note'), // away periods (Dec 2026)
   ]).then(function(t){
-    const [instrRows,availRows,oneOffRows]=t;
+    const [instrRows,availRows,oneOffRows,awayRows]=t;
     instructors=instrRows.map(function(r){ return {
       id:r.id, name:r.name, email:r.email, yearMin:r.year_min, yearMax:r.year_max,
       authUserId:r.auth_user_id, active: r.active!==false, packUpCustomColors: !!r.pack_up_custom_colors,
@@ -14107,6 +14220,9 @@ function fetchInstructorsGroup(){
       }),
       oneOffs: oneOffRows.filter(function(o){ return o.instructor_id===r.id; }).map(function(o){
         return {date:new Date(o.the_date), off:o.off, start:o.start_min, end:o.end_min};
+      }),
+      away: (awayRows||[]).filter(function(a){ return a.instructor_id===r.id; }).map(function(a){
+        return {id:a.id, start:a.start_date, end:a.end_date, note:a.note||''};
       }),
     }; });
   });
