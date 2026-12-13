@@ -5645,13 +5645,13 @@ function openSlotsForCreditHere(credit, weekOff, excludeSessionId){
         if(excludeSessionId){ const cur=findSession(excludeSessionId); if(cur && toKey(cur.date)===dateKey && cur.start===start) return; } // rescheduling: not its own current time
         // Centre-wide ratio decides (Oct 2026, see ratioDay): room in person → a Pod if one fits,
         // otherwise Unassigned for front desk to seat; else room online → Online.
-        if(ratioHasRoom(dateKey, start, duration, false)){
+        if(ratioHasRoomActual(dateKey, start, duration, false)){
           const podId=pickBestPod(weekday, dateKey, start, duration, student.year);
           const cov=podId? podCoverageDetail(podId, weekday, start, duration, date) : null;
           opts.push({date, start, duration, podId:podId||null, online:false, instructorId:cov? cov.primaryInstructorId : null});
           return;
         }
-        if(ratioHasRoom(dateKey, start, duration, true)){
+        if(ratioHasRoomActual(dateKey, start, duration, true)){
           const onShift=instructorsOnShift(weekday, start, duration, date);
           const onlineInstr=onShift.find(function(instr){ return !instructorOnlineBlocked(instr.id, dateKey, start, duration); }) || onShift[0];
           if(onlineInstr) opts.push({date, start, duration, podId:null, online:true, instructorId:onlineInstr.id});
@@ -5672,7 +5672,7 @@ function bookSlot(creditId, dateKey, start, duration, podId, instructorId, onlin
   const student=findStudent(credit.studentId);
   // Rare race — someone else took the last place between opening the picker and clicking Book.
   // Re-checked against the centre-wide ratio (Oct 2026), same rule the picker used.
-  if(!ratioHasRoom(dateKey, Number(start), Number(duration), !!online)){
+  if(!ratioHasRoomActual(dateKey, Number(start), Number(duration), !!online)){
     toast("That time just filled up — refresh and pick another time.");
     return;
   }
@@ -6167,7 +6167,8 @@ function heldSpotStudents(){ return students.filter(function(s){ return s.heldUn
 // part of a rostered shift the instructor is really there for: their own hours for that one date (a day
 // off, or starting later / finishing earlier) and, today, an early check-out both trim it. A swapped-in
 // cover or a schedule-grid day change is front desk's own arrangement and is taken as it stands.
-// Used only by the under-ratio warning (actualStaff), so booking availability is unchanged.
+// Used (actualStaff) by the under-ratio warning and the parent make-up picker only — regular rostered
+// students, front desk bookings and permanent availability still go by the roster.
 function instructorActualSpan(sh, date){
   let start=sh.start, end=sh.end;
   const dk=toKey(date), instr=findInstructor(sh.instructorId);
@@ -6230,14 +6231,20 @@ function ratioDay(dateKey, includeHeld, actualStaff){
   return (ratioDayCache[cacheKey]={capIn, capOn, kidsIn, kidsOn, staffN, sig});
 }
 // Fewest open places at any moment in [start, start+duration) — in person, or online.
-function ratioSeatsOpen(dateKey, start, duration, online, includeHeld){
-  const d=ratioDay(dateKey, includeHeld);
+function ratioSeatsOpen(dateKey, start, duration, online, includeHeld, actualStaff){
+  const d=ratioDay(dateKey, includeHeld, actualStaff);
   const cap=online? d.capOn : d.capIn, kids=online? d.kidsOn : d.kidsIn;
   let min=Infinity;
   for(let i=ratioIdx(start); i<ratioIdx(start+duration); i++) min=Math.min(min, cap[i]-kids[i]);
   return min===Infinity? 0 : Math.max(0, min);
 }
 function ratioHasRoom(dateKey, start, duration, online){ return ratioSeatsOpen(dateKey, start, duration, online)>0; }
+// Dec 2026, per Allie: "if i changed staff hours, then this is the actual hours that are staffed at
+// work. it shouldnt affect any regularly rostered student, but it should affect how a parent sees
+// availability for a makeup session booking" — same check, but counting only the hours instructors are
+// really there (their own one-day hours and early check-out, see instructorActualSpan). Used by the
+// parent make-up / reschedule picker and its booking re-check only.
+function ratioHasRoomActual(dateKey, start, duration, online){ return ratioSeatsOpen(dateKey, start, duration, online, false, true)>0; }
 
 /* ---------- Under-ratio alerts (Dec 2026) ---------- */
 // Per Allie: "if enough students have cancelled a session to bring us under ratio we automatically get
