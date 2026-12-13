@@ -1002,7 +1002,8 @@ function podShiftsOn(podId, date){
   if(ov) return [{start:ov.start, end:ov.end, closesLate:false, instructorId:ov.instructorId||null, oneOff:true}];
   const weekday=WEEKDAY_KEYS[(date.getDay()+6)%7];
   return podBlocksForDay(podId, weekday).map(function(b){
-    return {start:b.start, end:b.end, closesLate:!!b.closesLate, instructorId:blockInstructorOn(b, date), oneOff:false};
+    const swap=(b.oneOffCoverage||[]).some(function(o){ return toKey(o.date)===toKey(date); });
+    return {start:b.start, end:b.end, closesLate:!!b.closesLate, instructorId:blockInstructorOn(b, date), oneOff:false, swap:swap};
   });
 }
 
@@ -6162,11 +6163,29 @@ function ratioIdx(min){ return Math.floor(min/RATIO_STEP); }
 // regular times; on-the-day checks (make-ups, +30, today) leave them out (Oct 2026, per Allie: "i
 // dont want it to affect on-the-day availability, just permanent availability").
 function heldSpotStudents(){ return students.filter(function(s){ return s.heldUntil && !isStudentInactive(s) && (!LOCATIONS || currentLocation==='all' || studentLocation(s)===currentLocation); }); }
-function ratioDay(dateKey, includeHeld){
+// Dec 2026, per Allie: "i need the under ratio warnings to be checked once i accomodate staff" — the
+// part of a rostered shift the instructor is really there for: their own hours for that one date (a day
+// off, or starting later / finishing earlier) and, today, an early check-out both trim it. A swapped-in
+// cover or a schedule-grid day change is front desk's own arrangement and is taken as it stands.
+// Used only by the under-ratio warning (actualStaff), so booking availability is unchanged.
+function instructorActualSpan(sh, date){
+  let start=sh.start, end=sh.end;
+  const dk=toKey(date), instr=findInstructor(sh.instructorId);
+  if(instr && !sh.oneOff && !sh.swap){
+    const o=(instr.oneOffs||[]).find(function(x){ return toKey(x.date)===dk; });
+    if(o){ if(o.off) return null; start=Math.max(start, o.start); end=Math.min(end, o.end); }
+  }
+  if(dk===toKey(simNow())){
+    const recs=instructorAttendanceRecordsFor(sh.instructorId, dk);
+    if(recs.length && !instructorOpenRecord(sh.instructorId, dk)) end=Math.min(end, recs[recs.length-1].checkOut);
+  }
+  return end>start? {start:start, end:end} : null;
+}
+function ratioDay(dateKey, includeHeld, actualStaff){
   // Cleared on every render(); the signature (worked out once per render) catches anything else.
   const held=includeHeld? heldSpotStudents() : [];
   const sig=ratioDataSig()+'|'+held.map(function(s){ return s.id+s.recurring.length; }).join(',');
-  const cacheKey=dateKey+(includeHeld?'|held':'')+'|'+currentLocation; // per room (Locations, Dec 2026)
+  const cacheKey=dateKey+(includeHeld?'|held':'')+(actualStaff?'|actual':'')+'|'+currentLocation; // per room (Locations, Dec 2026)
   if(ratioDayCache[cacheKey] && ratioDayCache[cacheKey].sig===sig) return ratioDayCache[cacheKey];
   const n=ratioIdx(24*60), date=new Date(dateKey);
   const capIn=new Array(n).fill(0), capOn=new Array(n).fill(0), kidsIn=new Array(n).fill(0), kidsOn=new Array(n).fill(0);
@@ -6182,6 +6201,7 @@ function ratioDay(dateKey, includeHeld){
       : podShiftsOn(pod.id, date);
     shifts.forEach(function(sh){
       if(!sh.instructorId) return;
+      if(actualStaff && !includeHeld){ const span=instructorActualSpan(sh, date); if(!span) return; sh={start:span.start, end:span.end, instructorId:sh.instructorId}; }
       for(let i=ratioIdx(sh.start); i<ratioIdx(sh.end) && i<n; i++) onShift[i][sh.instructorId]=true;
     });
   });
@@ -6244,7 +6264,7 @@ function underRatioWindowsHere(){
   for(let d=0; d<UNDER_RATIO_DAYS; d++){
     const date=addDays(now, d), dateKey=toKey(date), wd=date.getDay();
     if(wd===0 || wd===6 || isClosedDate(date) || termBreakOn(date)) continue;
-    const r=ratioDay(dateKey, false), canc=cancelledKidsByStep(dateKey);
+    const r=ratioDay(dateKey, false, true), canc=cancelledKidsByStep(dateKey);
     let run=null;
     const close=function(){
       if(run && (run.end-run.start)>=UNDER_RATIO_MIN_MINUTES) out.push(run);
@@ -14708,5 +14728,4 @@ if(supabaseClient){
   setInterval(function(){ autoCheckOutPastClose(); renderUnlessEditing(); }, 30000);
 }
 </script>
-</body>
-</html>
+</body></html>
