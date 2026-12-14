@@ -6918,8 +6918,12 @@ function saveNewStudent(){
     .filter(function(r){ return r.preferredPodId; })
     .map(function(r){ return {podId:r.preferredPodId, effectiveFrom:new Date(toKey(simNow())), weekday:r.weekday}; });
   if(preferredPodAssignments.length) newStudent.podAssignments=preferredPodAssignments;
-  // Locations (Dec 2026): a child enrolled from the ESMS tab belongs to ESMS.
-  if(LOCATIONS && currentLocation!=='all' && currentLocation!=='main') newStudent.location=currentLocation;
+  // Locations (Dec 2026): a child enrolled from the ESMS tab belongs to ESMS — and so do the regular
+  // days picked there (they were checked against ESMS's own times), not just the child's record.
+  if(LOCATIONS && currentLocation!=='all' && currentLocation!=='main'){
+    newStudent.location=currentLocation;
+    newStudent.recurring.forEach(function(r){ r.location=currentLocation; });
+  }
   students.push(newStudent);
   if(allStudents && allStudents!==students) allStudents.push(newStudent);
   // Every remote write below is chained into ONE ordered sequence — parent (if new) -> student ->
@@ -6944,7 +6948,7 @@ function saveNewStudent(){
       });
     }).then(function(r){
       if(r.error || !newStudent.recurring.length) return r;
-      return supabaseClient.from('student_recurring_slots').insert(newStudent.recurring.map(function(rec){ return {student_id:newStudent.id, weekday:rec.weekday, start_min:rec.start}; }));
+      return supabaseClient.from('student_recurring_slots').insert(newStudent.recurring.map(function(rec){ return {student_id:newStudent.id, weekday:rec.weekday, start_min:rec.start, location:rec.location||null}; }));
     }).then(function(r){
       if(r.error || !newStudent.podAssignments || !newStudent.podAssignments.length) return r;
       return supabaseClient.from('student_pod_assignments').insert(newStudent.podAssignments.map(function(a){
