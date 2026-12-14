@@ -12873,6 +12873,28 @@ function parentAnnouncementsHtml(parent){
     return true;
   }).map(function(a){ return '<div class="banner parent-announcement">'+a.html+'</div>'; }).join('');
 }
+// The summer period a parent is shown (current, else the next one opened to parents) — same pick as
+// renderParentSummerTab().
+function parentSummerPeriod(){
+  return termBreaks.filter(function(t){ return t.visibleToParents; }).find(function(t){ return termBreakOn(simNow())===t; })
+    || termBreaks.filter(function(t){ return t.visibleToParents && toKey(t.startDate)>=toKey(simNow()); }).sort(function(a,b){ return toKey(a.startDate).localeCompare(toKey(b.startDate)); })[0]
+    || null;
+}
+// Dec 2026, per Allie: "every parent that hasn't set all of their summer sessions through the webapp, to
+// receive a warning message when logging on that says 'Summer sessions not booked yet - book now'".
+// Shown on every parent page while any child they can book for still has summer sessions left.
+function parentSummerReminderHtml(parent, onSummerTab){
+  const tb=parentSummerPeriod();
+  if(!tb || toKey(simNow())>toKey(tb.endDate)) return '';
+  const left=(parent.studentIds||[]).map(findStudent).filter(function(s){
+    return s && parentCanManage(s.id) && !summerSkipReason(s, tb) && studentTermBreakRemaining(tb, s.id)>0;
+  }).map(function(s){ const n=studentTermBreakRemaining(tb, s.id); return escapeHtml(s.name)+' has '+n+' session'+(n===1?'':'s')+' left to book'; });
+  if(!left.length) return '';
+  return '<div class="banner danger" style="display:flex;align-items:center;gap:12px;flex-wrap:wrap">'
+    +'<div style="flex:1;min-width:200px"><b>⚠️ Summer sessions not booked yet — book now</b><div class="small" style="margin-top:2px">'+left.join(' · ')+'.</div></div>'
+    +(onSummerTab? '' : '<button class="btn sm primary" onclick="setParentTab(\'summer\')">Book now</button>')
+  +'</div>';
+}
 function renderParent(){
   // See the matching comment in renderInstructor() — same old pre-Supabase demo mechanism, same fix.
   const parentId = supabaseClient ? (currentUser && currentUser.parentId) : state.parentLoggedIn;
@@ -12885,7 +12907,7 @@ function renderParent(){
   // whole view. Sept 2026, after Allie reported "loading data has failed" for a parent at login.
   if(!parent) return '<div class="card"><p class="small muted">Your login isn\'t linked to a parent record — ask front desk to check your account.</p></div>';
   const tab=PARENT_TABS.some(function(t){ return t.id===state.parentTab; })? state.parentTab : 'home';
-  let html=parentAnnouncementsHtml(parent)+renderParentTabsBar(tab);
+  let html=parentSummerReminderHtml(parent, tab==='summer')+parentAnnouncementsHtml(parent)+renderParentTabsBar(tab);
   if(tab==='summer'){ html+=renderParentSummerTab(parent); html+=renderTermBreakBookingModal(); html+=renderTermBreakRecurringModal(); html+=renderTermBreakPlanModal(); html+=renderTermBreakEditModal(); return html; }
 
   html+='<div class="card"><div class="card-head"><h2>Welcome, '+parent.name+'</h2><button class="btn sm ghost" onclick="'+(supabaseClient?'logOut()':'parentLogout()')+'">Log out</button></div>'
