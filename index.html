@@ -3123,10 +3123,14 @@ function studentPlanOn(studentId, date){
   const student=findStudent(studentId);
   const dateKey=toKey(date);
   const pending=(student.planChanges||[]).filter(function(pc){ return toKey(pc.effectiveFrom)<=dateKey; });
-  if(pending.length===0) return {sessionsPerWeek:student.sessionsPerWeek, recurring:student.recurring, stopped:false};
+  if(pending.length===0) return {sessionsPerWeek:student.sessionsPerWeek, recurring:student.recurring, stopped:false, duration:student.duration};
   pending.sort(function(a,b){ return toKey(a.effectiveFrom).localeCompare(toKey(b.effectiveFrom)); });
   const active=pending[pending.length-1];
-  return {sessionsPerWeek: active.stopped?0:active.sessionsPerWeek, recurring: active.stopped?[]:active.recurring, stopped:!!active.stopped};
+  // Session length (Dec 2026): the latest change that set one — a later change that only moves days
+  // keeps the new length rather than falling back to the old one.
+  const withLen=pending.filter(function(pc){ return pc.duration; });
+  const duration=withLen.length? withLen[withLen.length-1].duration : student.duration;
+  return {sessionsPerWeek: active.stopped?0:active.sessionsPerWeek, recurring: active.stopped?[]:active.recurring, stopped:!!active.stopped, duration:duration};
 }
 // Promotes any scheduled plan change whose effective date has arrived into the student's actual
 // current plan (student.recurring/sessionsPerWeek), so ordinary display code always just reads
@@ -3139,6 +3143,8 @@ function applyPlanChanges(){
     due.sort(function(a,b){ return toKey(a.effectiveFrom).localeCompare(toKey(b.effectiveFrom)); });
     const latest=due[due.length-1];
     student.sessionsPerWeek = latest.stopped? 0 : latest.sessionsPerWeek;
+    const lenChange=due.filter(function(pc){ return pc.duration; }).pop(); // session length change (Dec 2026)
+    if(lenChange) student.duration=lenChange.duration;
     // A plan change doesn't record rooms (Locations, Dec 2026) — a day keeps the room it was in before.
     const oldRec=student.recurring||[];
     student.recurring = latest.stopped? [] : (latest.recurring||[]).map(function(r){
@@ -3172,7 +3178,7 @@ function applyPlanChanges(){
       const newRecurring=student.recurring;
       dbWrite('saving a plan change that has taken effect', function(){
         return supabaseClient.from('students').update({
-          sessions_per_week:student.sessionsPerWeek,
+          sessions_per_week:student.sessionsPerWeek, duration:student.duration,
           stopped_from: student.stoppedFrom? toKey(student.stoppedFrom) : null
         }).eq('id', student.id).then(function(r){
           if(r.error) return r;
@@ -3227,7 +3233,7 @@ function openPlanChangeForm(studentId){
   const student=findStudent(studentId);
   state.planChangeForm={
     studentId, mode:'stop', effectiveFrom:toKey(simNow()),
-    sessionsPerWeek: student.sessionsPerWeek,
+    sessionsPerWeek: student.sessionsPerWeek, duration: student.duration,
     recurring: (student.recurring||[]).map(function(r){ return {weekday:r.weekday, start:r.start}; }),
     // Untouched snapshot of the row-for-row CURRENT pattern, purely for display (see
     // renderRecurringPickers' originals param) — recurring above is the editable copy and gets
@@ -3252,9 +3258,18 @@ function setPlanChangeSessionsPerWeek(v){
   const f=state.planChangeForm;
   const student=findStudent(f.studentId);
   f.sessionsPerWeek=Number(v);
-  const starts=possibleStarts(student.duration);
+  const starts=possibleStarts(f.duration||student.duration);
   while(f.recurring.length<f.sessionsPerWeek) f.recurring.push({weekday:unusedWeekday(f.recurring), start:starts[0]});
   f.recurring=f.recurring.slice(0,f.sessionsPerWeek);
+  f.error='';
+  render();
+}
+// Session length (Dec 2026) — a start time that no longer fits before closing moves to the latest one that does.
+function setPlanChangeDuration(v){
+  const f=state.planChangeForm;
+  f.duration=Number(v);
+  const starts=possibleStarts(f.duration);
+  f.recurring.forEach(function(r){ if(starts.indexOf(r.start)<0) r.start=starts.filter(function(t){ return t<=r.start; }).pop() || starts[0]; });
   f.error='';
   render();
 }
@@ -3274,7 +3289,15 @@ function savePlanChange(){
     effectiveFrom:new Date(f.effectiveFrom), stopped,
     sessionsPerWeek: stopped? 0 : Number(f.sessionsPerWeek),
     recurring: stopped? [] : f.recurring.map(function(r){ return {weekday:r.weekday, start:r.start}; }),
+    duration:null,
   };
+  // Session length (Dec 2026): only recorded when it differs from the length that would otherwise
+  // apply from that date (worked out without any change already saved for that same date).
+  const keepChanges=student.planChanges;
+  student.planChanges=(keepChanges||[]).filter(function(pc){ return toKey(pc.effectiveFrom)!==f.effectiveFrom; });
+  const lenFrom=studentPlanOn(student.id, new Date(f.effectiveFrom)).duration;
+  student.planChanges=keepChanges;
+  if(!stopped && Number(f.duration) && Number(f.duration)!==lenFrom) change.duration=Number(f.duration);
   // One pending change per effective date — re-saving the same date replaces it, same convention
   // as the standing Pod pin (saveStudentPodAssignment) uses for its own dated history.
   student.planChanges = (student.planChanges||[]).filter(function(pc){ return toKey(pc.effectiveFrom)!==f.effectiveFrom; });
@@ -3322,7 +3345,7 @@ function savePlanChange(){
     // this idempotent on re-save, same as the local array replace above.
     return supabaseClient.from('student_plan_changes').delete().eq('student_id', student.id).eq('effective_from', f.effectiveFrom).then(function(){
       return supabaseClient.from('student_plan_changes').insert({
-        id:change.id, student_id:student.id, effective_from:f.effectiveFrom, stopped:stopped, sessions_per_week:change.sessionsPerWeek
+        id:change.id, student_id:student.id, effective_from:f.effectiveFrom, stopped:stopped, sessions_per_week:change.sessionsPerWeek, duration:change.duration
       });
     }).then(function(r){
       if(r.error || stopped || !change.recurring.length) return r;
@@ -3334,7 +3357,7 @@ function savePlanChange(){
   regenerateAllRecurring();
   toast(student.name+(stopped
     ? ' scheduled to stop attending from '+fmtShort(new Date(f.effectiveFrom))+'.'
-    : '’s schedule changing to '+change.sessionsPerWeek+'x/week from '+fmtShort(new Date(f.effectiveFrom))+'.')
+    : '’s schedule changing to '+change.sessionsPerWeek+'x/week'+(change.duration? ', '+change.duration+' min sessions (was '+lenFrom+')' : '')+' from '+fmtShort(new Date(f.effectiveFrom))+'.')
     +(movedCount? (stopped
       ? ' '+movedCount+' upcoming session'+(movedCount===1?'':'s')+' cleared (standing ones removed, any one-off bookings kept as cancelled).'
       : ' '+movedCount+' upcoming standing session'+(movedCount===1?'':'s')+' regenerated to match.') : ''));
@@ -3983,6 +4006,7 @@ function generateRecurringSessionsHere(student, weeksAhead, deferredSessions, on
       const dateKey=toKey(date);
       if(isStudentOnHold(student.id, date)) return; // on hold — leave this occurrence unbooked
       const plan=studentPlanOn(student.id, date); // respects any scheduled stop/frequency change
+      const planLen=plan.duration||student.duration; // session length that governs this date (Dec 2026)
       const slot=(plan.recurring||[]).find(function(r){ return r.weekday===weekday; });
       if(!slot) return; // this weekday isn't part of whichever plan governs this date
       if(onlyLoc && slotLocation(student, slot)!==onlyLoc) return; // another room's session — its own pass books it
@@ -4002,7 +4026,7 @@ function generateRecurringSessionsHere(student, weeksAhead, deferredSessions, on
         // moment something actually opens up, rather than sitting unassigned until someone happens
         // to notice and fix it by hand.
         if(dup.podId==null && !dup.online){
-          const loc=resolveStandingLocation(student.id, weekday, dateKey, date, slot.start, student.duration, student.year);
+          const loc=resolveStandingLocation(student.id, weekday, dateKey, date, slot.start, planLen, student.year);
           if(loc.podId || loc.online){
             // Only staff logins (or offline/demo mode) may actually persist this self-heal —
             // a parent or instructor login has no valid RLS write permission for this
@@ -4019,7 +4043,7 @@ function generateRecurringSessionsHere(student, weeksAhead, deferredSessions, on
                 pod_id:null, online:true, instructor_id:dup.instructorId, instructor_id_2:null, handoff_min:null
               }).eq('id', dup.id); });
             } else {
-              const cov=podCoverageDetail(loc.podId, weekday, slot.start, student.duration, date);
+              const cov=podCoverageDetail(loc.podId, weekday, slot.start, planLen, date);
               dup.podId=loc.podId; dup.instructorId=cov.primaryInstructorId; dup.instructorId2=cov.secondaryInstructorId; dup.handoff=cov.handoffAt;
               if(canPersist) dbWrite('filling a previously-unassigned standing session', function(){ return supabaseClient.from('sessions').update({
                 pod_id:dup.podId, instructor_id:dup.instructorId, instructor_id_2:dup.instructorId2, handoff_min:dup.handoff
@@ -4030,16 +4054,16 @@ function generateRecurringSessionsHere(student, weeksAhead, deferredSessions, on
         }
         return;
       }
-      if(studentOverlapClash(student.id, dateKey, slot.start, student.duration, null)) return;
-      const loc=resolveStandingLocation(student.id, weekday, dateKey, date, slot.start, student.duration, student.year);
+      if(studentOverlapClash(student.id, dateKey, slot.start, planLen, null)) return;
+      const loc=resolveStandingLocation(student.id, weekday, dateKey, date, slot.start, planLen, student.year);
       // No eligible Pod/Online instructor is staffed/available for this exact day+time (or nothing
       // was pinned and no Pod anywhere is staffed). This USED to mean the occurrence was simply
       // never created — a student's regular class could silently vanish for a day with nothing
       // anywhere to show it. Instead, still create the session, just with no Pod/instructor —
       // visible on the Schedule tab's "Unassigned" section so front desk can see and fix it
       // directly (assign a Pod once one opens up), rather than it disappearing unnoticed.
-      const cov=loc.podId? podCoverageDetail(loc.podId, weekday, slot.start, student.duration, date) : {primaryInstructorId: loc.online? loc.instructorId : null, secondaryInstructorId:null, handoffAt:null}; // tolerant of a short unattended gap (UNATTENDED_TOLERANCE_MIN), same as pickBestPod just validated
-      const recSess={id:newId()||('sess'+(nextSessionId++)), studentId:student.id, podId:loc.podId||null, online:!!loc.online, instructorId:cov.primaryInstructorId, instructorId2:cov.secondaryInstructorId, handoff:cov.handoffAt, date, start:slot.start, duration:student.duration, status:'scheduled', bookedBy:'staff', creditId:null, recurring:true};
+      const cov=loc.podId? podCoverageDetail(loc.podId, weekday, slot.start, planLen, date) : {primaryInstructorId: loc.online? loc.instructorId : null, secondaryInstructorId:null, handoffAt:null}; // tolerant of a short unattended gap (UNATTENDED_TOLERANCE_MIN), same as pickBestPod just validated
+      const recSess={id:newId()||('sess'+(nextSessionId++)), studentId:student.id, podId:loc.podId||null, online:!!loc.online, instructorId:cov.primaryInstructorId, instructorId2:cov.secondaryInstructorId, handoff:cov.handoffAt, date, start:slot.start, duration:planLen, status:'scheduled', bookedBy:'staff', creditId:null, recurring:true};
       sessions.push(recSess);
       if(deferredSessions){
         deferredSessions.push(recSess);
@@ -11778,7 +11802,7 @@ function renderPlanChangeModal(){
   const f=state.planChangeForm;
   if(!f) return '';
   const student=findStudent(f.studentId);
-  const starts=possibleStarts(student.duration);
+  const starts=possibleStarts(f.duration||student.duration);
   const pending=(student.planChanges||[]).slice().sort(function(a,b){ return toKey(a.effectiveFrom).localeCompare(toKey(b.effectiveFrom)); });
   let html='<div class="overlay" onclick="if(event.target===this) closePlanChangeForm()"><div class="modal">';
   html+='<h3>Stop or change '+student.name+'’s plan</h3>';
@@ -11787,15 +11811,19 @@ function renderPlanChangeModal(){
   // Sept 2026, per Allie: state what they're currently on up front, before front desk touches
   // anything — "used to come on Mondays, now Tuesdays" only reads clearly if the "used to" half is
   // right there too, not just implied by whatever the pickers happened to default to.
-  html+='<div class="small muted" style="margin-bottom:8px">Currently: '+(f.originalRecurring.length? f.originalRecurring.map(function(r){ return r.weekday+' '+minToLabel(r.start); }).join(', ') : 'Not currently on a standing schedule')+'</div>';
+  html+='<div class="small muted" style="margin-bottom:8px">Currently: '+(f.originalRecurring.length? f.originalRecurring.map(function(r){ return r.weekday+' '+minToLabel(r.start); }).join(', ')+' · '+student.duration+' min sessions' : 'Not currently on a standing schedule')+'</div>';
   html+='<div style="display:flex;gap:14px;margin-bottom:8px;font-size:.8rem">'
     +'<label style="display:flex;align-items:center;gap:5px;font-weight:400;margin:0"><input type="radio" name="pcmode" style="width:auto" '+(f.mode==='stop'?'checked':'')+' onchange="setPlanChangeMode(\'stop\')"/> Stop attending</label>'
-    +'<label style="display:flex;align-items:center;gap:5px;font-weight:400;margin:0"><input type="radio" name="pcmode" style="width:auto" '+(f.mode==='frequency'?'checked':'')+' onchange="setPlanChangeMode(\'frequency\')"/> Change frequency</label>'
+    +'<label style="display:flex;align-items:center;gap:5px;font-weight:400;margin:0"><input type="radio" name="pcmode" style="width:auto" '+(f.mode==='frequency'?'checked':'')+' onchange="setPlanChangeMode(\'frequency\')"/> Change frequency, length or days</label>'
   +'</div>';
   html+='<label>Effective from</label><input type="date" value="'+f.effectiveFrom+'" onchange="setPlanChangeField(\'effectiveFrom\',this.value)"/>';
   if(f.mode==='frequency'){
     html+='<label>Sessions per week</label><select onchange="setPlanChangeSessionsPerWeek(this.value)">'
       +SESSIONS_PER_WEEK_OPTIONS.map(function(n){ return '<option value="'+n+'"'+(n===f.sessionsPerWeek?' selected':'')+'>'+n+'x/week</option>'; }).join('')
+      +'</select>';
+    // Session length (Dec 2026, per Allie: "i need to be able to change the session length as well as frequency per student").
+    html+='<label>Session length</label><select onchange="setPlanChangeDuration(this.value)">'
+      +DURATIONS.concat(DURATIONS.indexOf(f.duration)<0? [f.duration] : []).map(function(d){ return '<option value="'+d+'"'+(d===f.duration?' selected':'')+'>'+d+' min</option>'; }).join('')
       +'</select>';
     html+='<label>New regular schedule</label>';
     html+=renderRecurringPickers(f.recurring, starts, 'setPlanChangeRecurringSlot', null, f.originalRecurring);
@@ -11807,7 +11835,7 @@ function renderPlanChangeModal(){
   if(pending.length>0){
     html+='<h3 style="margin-top:18px">Scheduled changes</h3><table><tr><th>From</th><th>Change</th><th></th></tr>'
       +pending.map(function(pc){
-        const desc = pc.stopped? 'Stop attending' : pc.sessionsPerWeek+'x/week';
+        const desc = pc.stopped? 'Stop attending' : pc.sessionsPerWeek+'x/week'+(pc.duration? ' · '+pc.duration+' min' : '');
         return '<tr><td>'+fmtShort(pc.effectiveFrom)+'</td><td class="small">'+desc+'</td>'
           +'<td><button class="btn sm ghost" onclick="cancelPlanChange(\''+student.id+'\',\''+toKey(pc.effectiveFrom)+'\')">Remove</button></td></tr>';
       }).join('')
@@ -14341,7 +14369,7 @@ function fetchStudentsGroup(){
     fetchTablePaginated('student_recurring_slots','student_id,weekday,start_min,location'),
     fetchTablePaginated('student_holds','id,student_id,start_date,end_date,note,credits_issued'),
     fetchTablePaginated('student_pod_assignments','id,student_id,pod_id,effective_from,weekday,online,instructor_id'),
-    fetchTablePaginated('student_plan_changes','id,student_id,effective_from,stopped,sessions_per_week'),
+    fetchTablePaginated('student_plan_changes','id,student_id,effective_from,stopped,sessions_per_week,duration'),
     fetchTablePaginated('student_plan_change_recurring','plan_change_id,weekday,start_min'),
     fetchTablePaginated('student_guardians','student_id,parent_id,receives_emails,can_manage'),
   ]).then(function(t){
@@ -14360,7 +14388,7 @@ function fetchStudentsGroup(){
       holds: holdRows.filter(function(h){ return h.student_id===r.id; }).map(function(h){ return {id:h.id, start:new Date(h.start_date), end:new Date(h.end_date), note:h.note||'', creditsIssued:h.credits_issued||0}; }),
       podAssignments: podAssignRows.filter(function(a){ return a.student_id===r.id; }).map(function(a){ return {podId:a.pod_id, effectiveFrom:new Date(a.effective_from), weekday:a.weekday||null, online:a.online||false, instructorId:a.instructor_id||null}; }),
       planChanges: planChangeRows.filter(function(pc){ return pc.student_id===r.id; }).map(function(pc){ return {
-        id:pc.id, effectiveFrom:new Date(pc.effective_from), stopped:pc.stopped, sessionsPerWeek:pc.sessions_per_week,
+        id:pc.id, effectiveFrom:new Date(pc.effective_from), stopped:pc.stopped, sessionsPerWeek:pc.sessions_per_week, duration:pc.duration||null,
         recurring: planChangeRecurRows.filter(function(rec){ return rec.plan_change_id===pc.id; }).map(function(rec){ return {weekday:rec.weekday, start:rec.start_min}; }),
       }; }),
     }; });
