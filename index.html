@@ -12184,7 +12184,16 @@ function instructorUpcomingCoverShifts(instructorId){
       out.push({date:date, day, start:mine[0].start, end:mine[mine.length-1].end, podId:ov.podId, kind:'off'});
     }
   });
-  return out.sort(function(a,b){ return toKey(a.date).localeCompare(toKey(b.date)) || a.start-b.start; });
+  // A move to another Pod for the day (Dec 2026) is their own shift, not a picked-up one — see the
+  // same merge in instructorShiftsAhead. Drop the matching 'cover' + 'off' pair for that date.
+  const offDays={};
+  out.forEach(function(e){ if(e.kind==='off') offDays[toKey(e.date)]=(offDays[toKey(e.date)]||0)+1; });
+  const moved=out.filter(function(e){
+    const dk=toKey(e.date);
+    if(e.kind==='cover' && offDays[dk] && dayOverrideFor(e.podId, dk)){ offDays[dk]--; e.moved=true; return false; }
+    return true;
+  });
+  return moved.sort(function(a,b){ return toKey(a.date).localeCompare(toKey(b.date)) || a.start-b.start; });
 }
 
 // The instructor's actual shifts, date by date, for the next two weeks (Oct 2026, per Allie: "Rostered
@@ -12234,6 +12243,20 @@ function instructorShiftsAhead(instructorId){
       });
     });
   }
+  // Moved to another Pod for the day (Dec 2026, per Allie — Karthik showed "Not needed" on his POD 2
+  // shift after being moved to POD 3 for the day): their own shift taken off one Pod plus a one-off on
+  // another Pod the same day is one shift that moved, not a day off and an extra shift. Shown as their
+  // rostered shift on the new Pod, noted "Moved from …".
+  regular.forEach(function(r){
+    if(r.status!=='off') return;
+    const dk=toKey(r.date);
+    const i=oneOff.findIndex(function(o){ return toKey(o.date)===dk && !o.usualInstructorId && dayOverrideFor(o.podId, dk); });
+    if(i<0) return;
+    const o=oneOff.splice(i,1)[0], from=findPod(r.podId);
+    r.status=(o.start===r.start && o.end===r.end)? 'on' : 'changed';
+    r.note='Moved from '+(from? from.name : 'another Pod');
+    r.podId=o.podId; r.start=o.start; r.end=o.end;
+  });
   const byTime=function(a,b){ return toKey(a.date).localeCompare(toKey(b.date)) || a.start-b.start; };
   return {regular:regular.sort(byTime), oneOff:oneOff.sort(byTime)};
 }
