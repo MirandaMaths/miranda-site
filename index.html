@@ -5049,6 +5049,11 @@ function renderCheckInSearchPanel(){
   return html;
 }
 function checkInSearchResultsHtml(q){
+  // Every room at once (Dec 2026, per Allie: ESMS kids weren't found here) — each button first
+  // switches to that kid's room (roomCtx) so the check-in pop-up offers that room's sections.
+  return withLocation('all', function(){ return checkInSearchResultsHtmlInner(q); });
+}
+function checkInSearchResultsHtmlInner(q){
   const results=checkInSearchCandidates(q);
   let html='';
   if(q.trim()){
@@ -5065,12 +5070,16 @@ function checkInSearchResultsHtml(q){
           // "Issue Make-up Credit" and "Not in Today" right next to the check-in button in this same
           // dropdown, same two actions the Schedule list's own row buttons already offer as
           // Excused/No-show — see markStatus() — just reachable without leaving the search box).
+          const room = LOCATIONS? sessionLocation(s) : null;
+          const rc = room? 'roomCtx(\''+room+'\');' : '';
+          const roomObj = room && room!=='main'? LOCATIONS.find(function(l){ return l.id===room; }) : null;
+          const roomTag = roomObj? ' · 📍 '+escapeHtml(roomObj.name) : '';
           const extraActions = alreadyHere? '' :
-            '<button class="btn sm ghost" title="They let us know in advance — issues a make-up credit" onclick="markStatus(\''+s.id+'\',\'excused\')">Issue Make-up Credit</button>'
-            +'<button class="btn sm danger" title="No word from them — no make-up credit" onclick="markStatus(\''+s.id+'\',\'no-show\')">Not in Today</button>';
+            '<button class="btn sm ghost" title="They let us know in advance — issues a make-up credit" onclick="'+rc+'markStatus(\''+s.id+'\',\'excused\')">Issue Make-up Credit</button>'
+            +'<button class="btn sm danger" title="No word from them — no make-up credit" onclick="'+rc+'markStatus(\''+s.id+'\',\'no-show\')">Not in Today</button>';
           return '<div style="display:flex;gap:4px;align-items:stretch">'
-            +'<button class="btn sm ghost" style="text-align:left;justify-content:flex-start;flex:1;min-width:0" onclick="selectCheckInSearchResult(\''+s.id+'\')">'
-              +'<b>'+r.name+'</b> · '+rangeLabel(s.start,s.duration)+' · '+where+' &nbsp; '+actionBadge
+            +'<button class="btn sm ghost" style="text-align:left;justify-content:flex-start;flex:1;min-width:0" onclick="'+rc+'selectCheckInSearchResult(\''+s.id+'\')">'
+              +'<b>'+r.name+'</b> · '+rangeLabel(s.start,s.duration)+' · '+where+roomTag+' &nbsp; '+actionBadge
             +'</button>'
             +extraActions
           +'</div>';
