@@ -8191,6 +8191,18 @@ function renderCoverageGrid(weekDates){
     weekDates.forEach(function(d){
       const wd=WEEKDAY_KEYS[(d.getDay()+6)%7];
       const dk=toKey(d);
+      // Summer days (Dec 2026, per Allie: "even if its summer the staff hours are still 3-7, they
+      // shouldnt be"): show the summer shift and its summer times, and a click edits those times (the
+      // same editor as Summer → Summer shift times). Who works each summer day is set on the Summer tab.
+      const tbDay=termBreakOn(d);
+      if(tbDay){
+        if(isClosedDate(d)){ html+='<td class="small muted">Closed</td>'; return; }
+        const sh=termBreakShiftOn(tbDay, pod.id, d);
+        if(!sh){ html+='<td class="small muted" title="No summer shift on this Pod — assign summer instructors on the Summer tab">— ☀️</td>'; return; }
+        const si=findInstructor(sh.instructorId);
+        html+='<td style="cursor:pointer" onclick="openSummerShiftForm(\''+pod.id+'\',\''+dk+'\')" title="Summer hours — click to change this shift\'s times">'+(si? si.name : 'Unassigned')+' '+minToLabel(sh.start)+'–'+minToLabel(sh.end)+' · ☀️ summer</td>';
+        return;
+      }
       const summary=podCoverageSummary(pod.id, wd, d);
       const gap=summary==='Unassigned' || summary.indexOf('Unassigned')>=0;
       // Every cell is clickable (Sept 2026, per Allie: "click on a staff or unassigned name in the
@@ -9797,7 +9809,6 @@ function renderStaff(){
     html+=renderTermBreaksPanel();
     html+=renderSummerAttendancePanel(); // Nov 2026
     html+=renderSummerShiftTimesPanel(); // Nov 2026
-    html+=renderSummerShiftModal();
     // One child's summer days, and the booking screens it opens on top.
     html+=renderSummerAttendModal();
     html+=renderTermBreakRecurringModal();
@@ -9819,6 +9830,7 @@ function renderStaff(){
   html+=renderBookingModal();
   html+=renderPodAssignModal();
   html+=renderDayOverrideModal();
+  html+=renderSummerShiftModal(); // opened from Summer or from a summer day in Today's Schedule grid (Dec 2026)
   html+=renderCheckInModal();
   html+=renderCheckOutModal();
   html+=renderMoveModal();
