@@ -13713,6 +13713,17 @@ function renderSlotPicker(credit, rescheduleSessionId){
     +'<b style="flex:1;text-align:center">'+(week===0? 'This week' : week===1? 'Next week' : 'Week of '+fmtShort(monday))+'</b>'
     +'<button class="btn sm ghost" '+(week>=lastWeek?'disabled':'')+' onclick="setParentBookingWeek('+(week+1)+')">Later ›</button></div>';
   if(week===0 && sameDayMakeUpCutoffPassed()) html+='<div class="small muted" style="margin-bottom:6px">It\'s past 10:00am, so today isn\'t offered for a make-up.</div>';
+  // Dec 2026 (Joe Samra cancelled summer days for credits, then found no holiday times here): summer
+  // days are never offered as make-ups, so say so and point to the Summer Schedule tab instead.
+  let summerDays=0, summerTb=null;
+  for(let i=0;i<5;i++){ const d=addDays(monday,i); const tb=termBreakOn(d); if(tb && !isClosedDate(d)){ summerDays++; summerTb=tb; } }
+  if(summerDays){
+    const left=summerTb.visibleToParents? studentTermBreakRemaining(summerTb, credit.studentId) : 0;
+    const stu=findStudent(credit.studentId);
+    html+='<div class="banner info" style="margin-bottom:8px">Summer holiday days aren\'t shown here — make-up credits are used in term time. '
+      +(left>0? 'To book holiday program times, use the <b>Summer Schedule</b> tab'+(stu? ' ('+stu.name+' has '+left+' summer session'+(left===1?'':'s')+' left to book)' : '')+'. <button class="btn sm" onclick="setParentTab(\'summer\')">Go to Summer Schedule</button>' : 'Contact us if you need a holiday time.')
+      +'</div>';
+  }
   if(opts.length===0) html+='<div class="empty-note">No open times this week — try '+(week<lastWeek? 'a later week.' : 'an earlier week.')+'</div>';
   const byDay={};
   opts.forEach(function(o){ const k=toKey(o.date); (byDay[k]=byDay[k]||[]).push(o); });
