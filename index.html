@@ -8843,7 +8843,7 @@ function setFloorMinderToday(podId, instrId){
   reseatPodSessionsToday(podId);
 }
 function openStaffPodMoveForm(instructorId, fromPodId){
-  state.staffPodMoveForm={instructorId:instructorId, fromPodId:fromPodId, toPodId:'', swap:true, error:''};
+  state.staffPodMoveForm={instructorId:instructorId, fromPodId:fromPodId, toPodId:'', swap:true, keep:false, error:''};
   render();
 }
 function closeStaffPodMoveForm(){ state.staffPodMoveForm=null; render(); }
@@ -8859,6 +8859,15 @@ function saveStaffPodMove(){
   const fromName=findPod(f.fromPodId).name, toName=findPod(f.toPodId).name;
   const displaced=podMinderToday(f.toPodId);
   const other=(displaced && displaced!==f.instructorId)? displaced : null;
+  // Also minding another Pod/Section (Dec 2026, per Allie: "i should be able to set the same instructor
+  // to more than one section"): they stay on the one they're on and take this one too.
+  if(f.keep){
+    setFloorMinderToday(f.toPodId, f.instructorId);
+    toast(name+' is now minding '+toName+' as well as '+fromName+' today.'+(other? ' '+findInstructor(other).name+' is off '+toName+'.' : '')+' Nobody\x27s times have changed.', 7000);
+    state.staffPodMoveForm=null;
+    render();
+    return;
+  }
   setFloorMinderToday(f.toPodId, f.instructorId);
   setFloorMinderToday(f.fromPodId, (other && f.swap)? other : null);
   let msg=name+' is on '+toName+' today.';
@@ -8876,17 +8885,21 @@ function renderStaffPodMoveModal(){
   const displaced=f.toPodId? podMinderToday(f.toPodId) : null;
   const other=(displaced && displaced!==f.instructorId)? findInstructor(displaced) : null;
   let html='<div class="overlay" onclick="if(event.target===this) closeStaffPodMoveForm()"><div class="modal">';
-  html+='<h3>Move '+instr.name+' to another Pod today</h3>';
-  html+='<p>Today only: '+instr.name+' moves from <b>'+from.name+'</b> to the Pod you choose and minds its kids. <b>Their times don\'t change</b>, and neither do shifts, calendars or availability. Tomorrow everything is back to normal.</p>';
+  html+='<h3>'+instr.name+' — another Pod today</h3>';
+  html+='<div style="margin-bottom:8px"><label style="font-weight:400;display:block"><input type="radio" name="staffPodKeep" '+(!f.keep?'checked':'')+' onchange="setStaffPodMoveField(\'keep\',false)"/> <b>Move</b> them off '+from.name+' to another Pod</label>'
+    +'<label style="font-weight:400;display:block"><input type="radio" name="staffPodKeep" '+(f.keep?'checked':'')+' onchange="setStaffPodMoveField(\'keep\',true)"/> <b>Also</b> put them on another Pod — they stay on '+from.name+' too</label></div>';
+  html+='<p class="small muted">Today only. <b>Their times don\'t change</b>, and neither do shifts, calendars or availability. Tomorrow everything is back to normal.</p>';
   if(f.error) html+='<div class="banner danger">'+f.error+'</div>';
-  html+='<label>Move to</label><select onchange="setStaffPodMoveField(\'toPodId\',this.value)">'
+  html+='<label>'+(f.keep? 'Also mind' : 'Move to')+'</label><select onchange="setStaffPodMoveField(\'toPodId\',this.value)">'
     +'<option value="">Choose a Pod…</option>'
     +pods.filter(function(p){ return p.id!==f.fromPodId && p.active!==false; }).map(function(p){
       const m=podMinderToday(p.id);
       return '<option value="'+p.id+'"'+(p.id===f.toPodId?' selected':'')+'>'+p.name+(m? ' (now: '+findInstructor(m).name+')' : ' (nobody on it)')+'</option>';
     }).join('')
   +'</select>';
-  if(other){
+  if(f.keep){
+    if(other) html+='<div class="small muted" style="margin-top:10px">'+other.name+' is on '+findPod(f.toPodId).name+' right now and will come off it.</div>';
+  } else if(other){
     html+='<div style="margin-top:10px"><div class="small" style="margin-bottom:4px"><b>'+other.name+'</b> is on '+findPod(f.toPodId).name+' right now. What should happen to them?</div>'
       +'<label style="font-weight:400;display:block"><input type="radio" name="staffPodSwap" '+(f.swap?'checked':'')+' onchange="setStaffPodMoveField(\'swap\',true)"/> Swap: '+other.name+' moves to '+from.name+'</label>'
       +'<label style="font-weight:400;display:block"><input type="radio" name="staffPodSwap" '+(!f.swap?'checked':'')+' onchange="setStaffPodMoveField(\'swap\',false)"/> No swap: '+other.name+' comes off the floor, '+from.name+' has nobody</label>'
@@ -8896,7 +8909,7 @@ function renderStaffPodMoveModal(){
   }
   html+='<div style="display:flex;gap:8px;margin-top:14px;justify-content:flex-end">'
     +'<button class="btn ghost" onclick="closeStaffPodMoveForm()">Cancel</button>'
-    +'<button class="btn primary" onclick="saveStaffPodMove()">Move for today</button>'
+    +'<button class="btn primary" onclick="saveStaffPodMove()">'+(f.keep? 'Add for today' : 'Move for today')+'</button>'
   +'</div>';
   html+='</div></div>';
   return html;
