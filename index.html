@@ -2875,6 +2875,14 @@ function podCoverageDetail(podId, weekday, start, duration, date){
     const covered=Math.max(0, covEnd-covStart);
     return {gapMinutes:duration-covered, ok:(duration-covered)<=UNATTENDED_TOLERANCE_MIN, primaryInstructorId: covered>0? dayOv.instructorId : null, secondaryInstructorId:null, handoffAt:null};
   }
+  // A summer day (Dec 2026): staffed by that day's summer shift (termBreakShiftOn), not term-time shifts.
+  const tbOn=termBreakOn(date);
+  if(tbOn){
+    const sh=termBreakShiftOn(tbOn, podId, date);
+    if(!sh) return {gapMinutes:duration, ok:false, primaryInstructorId:null, secondaryInstructorId:null, handoffAt:null};
+    const cs=Math.max(sh.start,start), ce=Math.min(sh.end,end), cv=Math.max(0, ce-cs);
+    return {gapMinutes:duration-cv, ok:(duration-cv)<=UNATTENDED_TOLERANCE_MIN, primaryInstructorId: cv>0? sh.instructorId : null, secondaryInstructorId:null, handoffAt:null};
+  }
   const segs=podBlocksForDay(podId, weekday)
     .map(function(b){ return {start:Math.max(b.start,start), end:Math.min(b.end,end), instructorId:blockInstructorOn(b, date)}; })
     .filter(function(s){ return s.instructorId && s.end>s.start; })
@@ -2991,6 +2999,13 @@ function possibleStarts(duration){
   const arr=[];
   for(let t=CENTER_OPEN; t+duration<=CENTER_CLOSE; t+=START_STEP) arr.push(t);
   return arr;
+}
+// Start times for a booking on a given date: summer hours on a summer day (Dec 2026, per Allie: "when
+// i book a kid in for a summer day, i need to be able to select from the appropriate times"), else
+// the usual term-time hours.
+function bookingStarts(dateKey, duration){
+  const tb=dateKey? termBreakOn(new Date(dateKey)) : null;
+  return tb? termBreakPossibleStarts(tb, duration) : possibleStarts(duration);
 }
 
 // Whether a covering instructor's "best suited for" range (5.3) includes a given year — a
@@ -4253,7 +4268,7 @@ function openBooking(podId, dateKey){
   // Pod/Online picker appears (see sessionLocationValue) — a Pod's own id, '' for unassigned, or
   // 'online:<instructorId>' for an Online group; pickBestPod (auto-suggest) only ever proposes a
   // physical Pod, never Online — that's always a deliberate manual pick.
-  state.bookingForm={studentId:'', duration:dur, start:possibleStarts(dur)[0], location:podId||'', overrideOk:false, locationManual:!!podId, checkInNow:false};
+  state.bookingForm={studentId:'', duration:dur, start:bookingStarts(dateKey, dur)[0], location:podId||'', overrideOk:false, locationManual:!!podId, checkInNow:false};
   render();
 }
 function closeBooking(){ state.booking=null; render(); }
@@ -4279,7 +4294,7 @@ function openBookingForCredit(creditId){
   const dateKey=toKey(d);
   const dur=student.duration;
   state.booking={dateKey, creditId};
-  state.bookingForm={studentId:student.id, duration:dur, start:possibleStarts(dur)[0], location:'', overrideOk:false, locationManual:false, checkInNow:false};
+  state.bookingForm={studentId:student.id, duration:dur, start:bookingStarts(dateKey, dur)[0], location:'', overrideOk:false, locationManual:false, checkInNow:false};
   suggestBookingPod();
   render();
 }
@@ -4292,6 +4307,7 @@ function setBookingDate(v){
   if(closure){ toast("The centre's marked closed that day (\""+closure.label+"\") — pick a different date."); return; }
   state.booking.dateKey=v;
   state.bookingForm.overrideOk=false;
+  { const st=bookingStarts(v, state.bookingForm.duration); if(!st.includes(state.bookingForm.start)) state.bookingForm.start=st[0]; }
   suggestBookingPod();
   render();
 }
@@ -4336,7 +4352,7 @@ function setBookingStudent(sid){
   if(sid){
     const dur=findStudent(sid).duration;
     state.bookingForm.duration=dur;
-    const starts=possibleStarts(dur);
+    const starts=bookingStarts(state.booking.dateKey, dur);
     if(!starts.includes(state.bookingForm.start)) state.bookingForm.start=starts[0];
   }
   state.bookingForm.overrideOk=false;
@@ -4345,7 +4361,7 @@ function setBookingStudent(sid){
 }
 function setBookingDuration(v){
   state.bookingForm.duration=Number(v);
-  const starts=possibleStarts(state.bookingForm.duration);
+  const starts=bookingStarts(state.booking.dateKey, state.bookingForm.duration);
   if(!starts.includes(state.bookingForm.start)) state.bookingForm.start=starts[0];
   state.bookingForm.overrideOk=false;
   suggestBookingPod();
@@ -10578,7 +10594,7 @@ function renderBookingModal(){
   const date=new Date(b.dateKey);
   const weekday=WEEKDAY_KEYS[(date.getDay()+6)%7];
   const student=f.studentId? findStudent(f.studentId): null;
-  const starts=possibleStarts(f.duration);
+  const starts=bookingStarts(b.dateKey, f.duration);
   const end=f.start!=null? f.start+f.duration : null;
 
   const onlinePeak = (student && f.start!=null && onlineInstr)? instructorCombinedPeak(onlineInstr.id, b.dateKey, {start:f.start, duration:f.duration}) : 0;
