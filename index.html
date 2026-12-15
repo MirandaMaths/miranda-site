@@ -4557,6 +4557,9 @@ function confirmBooking(){
   const end=f.start+f.duration;
   const checkInNow = !!f.checkInNow && dateKey===toKey(simNow());
   const creditId=b.creditId||null;
+  // A summer day booked by front desk (not with a make-up credit) is a summer session and uses up one
+  // of the kid's summer allowance (Dec 2026, per Allie).
+  const summerSess = !creditId && !!termBreakOn(date);
 
   if(studentOverlapClash(student.id, dateKey, f.start, f.duration, null)){
     toast('Blocked — '+student.name+' already has an overlapping session that day.');
@@ -4571,7 +4574,7 @@ function confirmBooking(){
       toast(onlineBlockedMessage(onlineInstructorId, dateKey, f.start, f.duration));
       return;
     }
-    const newSess={id:newId()||('sess'+(nextSessionId++)), studentId:student.id, podId:null, instructorId:onlineInstructorId, instructorId2:null, handoff:null, online:true, date, start:f.start, duration:f.duration, status:'scheduled', bookedBy:'staff', creditId};
+    const newSess={id:newId()||('sess'+(nextSessionId++)), studentId:student.id, podId:null, instructorId:onlineInstructorId, instructorId2:null, handoff:null, online:true, date, start:f.start, duration:f.duration, status:'scheduled', bookedBy:'staff', creditId, termBreak:summerSess};
     sessions.push(newSess);
     // redeemCreditForBooking() updates the local credit right away but hands back its remote write
     // rather than firing it — chained here as a step AFTER the session insert resolves, since
@@ -4583,7 +4586,7 @@ function confirmBooking(){
     dbWrite('booking an online session'+(redeemWrite? ' and redeeming its make-up credit':'')+(checkInResult? ' and checking in':''), function(){
       let p=supabaseClient.from('sessions').insert({
         id:newSess.id, student_id:newSess.studentId, pod_id:null, instructor_id:newSess.instructorId, instructor_id_2:null, handoff_min:null, online:true,
-        the_date:toKey(newSess.date), start_min:newSess.start, duration:newSess.duration, status:newSess.status, booked_by:newSess.bookedBy, credit_id:newSess.creditId
+        the_date:toKey(newSess.date), start_min:newSess.start, duration:newSess.duration, status:newSess.status, booked_by:newSess.bookedBy, credit_id:newSess.creditId, term_break:summerSess
       });
       p=chainAfterInsert(p, redeemWrite);
       p=chainAfterInsert(p, checkInResult && checkInResult.write);
@@ -4600,7 +4603,7 @@ function confirmBooking(){
   // No Pod chosen at all — book it unassigned, same as any other slot nothing was staffed for
   // (5.10). Front desk can pick a Pod for it any time from the Schedule list.
   if(!pod){
-    const newSess={id:newId()||('sess'+(nextSessionId++)), studentId:student.id, podId:null, instructorId:null, instructorId2:null, handoff:null, date, start:f.start, duration:f.duration, status:'scheduled', bookedBy:'staff', creditId};
+    const newSess={id:newId()||('sess'+(nextSessionId++)), studentId:student.id, podId:null, instructorId:null, instructorId2:null, handoff:null, date, start:f.start, duration:f.duration, status:'scheduled', bookedBy:'staff', creditId, termBreak:summerSess};
     sessions.push(newSess);
     // See the Online branch above for why this is chained rather than fired independently.
     const redeemWrite=redeemCreditForBooking(creditId, newSess.id);
@@ -4608,7 +4611,7 @@ function confirmBooking(){
     dbWrite('booking an unassigned session'+(redeemWrite? ' and redeeming its make-up credit':'')+(checkInResult? ' and checking in':''), function(){
       let p=supabaseClient.from('sessions').insert({
         id:newSess.id, student_id:newSess.studentId, pod_id:null, instructor_id:null, instructor_id_2:null, handoff_min:null,
-        the_date:toKey(newSess.date), start_min:newSess.start, duration:newSess.duration, status:newSess.status, booked_by:newSess.bookedBy, credit_id:newSess.creditId
+        the_date:toKey(newSess.date), start_min:newSess.start, duration:newSess.duration, status:newSess.status, booked_by:newSess.bookedBy, credit_id:newSess.creditId, term_break:summerSess
       });
       p=chainAfterInsert(p, redeemWrite);
       p=chainAfterInsert(p, checkInResult && checkInResult.write);
@@ -4648,7 +4651,7 @@ function confirmBooking(){
     return;
   }
 
-  const newSess={id:newId()||('sess'+(nextSessionId++)), studentId:student.id, podId:pod.id, instructorId: cov.primaryInstructorId, instructorId2: cov.secondaryInstructorId, handoff: cov.handoffAt, date, start:f.start, duration:f.duration, status:'scheduled', bookedBy:'staff', creditId};
+  const newSess={id:newId()||('sess'+(nextSessionId++)), studentId:student.id, podId:pod.id, instructorId: cov.primaryInstructorId, instructorId2: cov.secondaryInstructorId, handoff: cov.handoffAt, date, start:f.start, duration:f.duration, status:'scheduled', bookedBy:'staff', creditId, termBreak:summerSess};
   sessions.push(newSess);
   // See the Online branch above for why this is chained rather than fired independently.
   const redeemWrite=redeemCreditForBooking(creditId, newSess.id);
@@ -4657,7 +4660,7 @@ function confirmBooking(){
     let p=supabaseClient.from('sessions').insert({
       id:newSess.id, student_id:newSess.studentId, pod_id:newSess.podId, instructor_id:newSess.instructorId,
       instructor_id_2:newSess.instructorId2, handoff_min:newSess.handoff, the_date:toKey(newSess.date),
-      start_min:newSess.start, duration:newSess.duration, status:newSess.status, booked_by:newSess.bookedBy, credit_id:newSess.creditId
+      start_min:newSess.start, duration:newSess.duration, status:newSess.status, booked_by:newSess.bookedBy, credit_id:newSess.creditId, term_break:summerSess
     });
     p=chainAfterInsert(p, redeemWrite);
     p=chainAfterInsert(p, checkInResult && checkInResult.write);
@@ -10659,6 +10662,13 @@ function renderBookingModal(){
       +locationOptionsHtml(weekday, b.dateKey, f.start||0, f.duration, f.location)
       +'</select>';
 
+  const tbBook = (!credit && student)? termBreakOn(date) : null;
+  if(tbBook){
+    const left=studentTermBreakRemaining(tbBook, student.id), total=studentTermBreakCredits(tbBook, student.id);
+    html+= left>0
+      ? '<div class="banner info">☀️ Summer hours — this counts as one of '+student.name+'\'s summer sessions ('+left+' of '+total+' left before this one).</div>'
+      : '<div class="banner warn">☀️ Summer hours — '+student.name+' has used all '+total+' of their summer sessions. You can still book it; it will take them over their allowance.</div>';
+  }
   if(student && isStudentOnHold(student.id, date)){
     html+='<div class="banner warn">⏸️ '+student.name+' is on hold for this date — booking them anyway is fine if they\'re actually coming in.</div>';
   }
