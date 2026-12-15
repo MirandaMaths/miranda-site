@@ -13443,7 +13443,7 @@ function fillTermBreakPlanWeekday(){
     if(termBreakPlanOpenStarts(tb, d.weekday, d.dateKey, f.duration).indexOf(st)>=0){ f.picks[d.dateKey]=st; filled++; } else if(termBreakDayStaffed(tb, d.weekday, d.dateKey)) full++; else unstaffed++;
   });
   f.error='';
-  toast(filled? 'Filled '+filled+' '+f.fillWeekday+(filled===1?'':'s')+' at '+minToLabel(st)+'.'+(full? ' '+full+' already full at that time.' : '')+(unstaffed? ' '+unstaffed+' unavailable (no staff).' : '') : 'That time isn\'t open on any '+f.fillWeekday+'.');
+  toast(filled? 'Filled '+filled+' '+f.fillWeekday+(filled===1?'':'s')+' at '+minToLabel(st)+'.'+(full? ' '+full+' already full at that time.' : '')+(unstaffed? ' '+unstaffed+' unavailable.' : '') : 'That time isn\'t open on any '+f.fillWeekday+'.');
   render();
 }
 function confirmTermBreakPlan(){
