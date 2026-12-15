@@ -1188,6 +1188,7 @@ function termBreakShiftOn(tb, podId, date){
   const dk=toKey(date);
   if(instructorAwayOn(instructorId, dk)) return null; // away (Dec 2026)
   const day=(tb.shiftDays||[]).find(function(d){ return d.podId===podId && d.dateKey===dk; });
+  if(day && day.unassigned) return null; // unassigned for this one day (Dec 2026)
   if(day) return {instructorId:instructorId, start:day.start, end:day.end, source:'day'};
   const wk=tb.coverageTimes && tb.coverageTimes[podId] && tb.coverageTimes[podId][weekday];
   if(wk) return {instructorId:instructorId, start:wk.start, end:wk.end, source:'weekly'};
@@ -1213,7 +1214,17 @@ function setTermBreakShiftDay(tb, podId, dateKey, start, end){
   tb.shiftDays=(tb.shiftDays||[]).filter(function(d){ return !(d.podId===podId && d.dateKey===dateKey); });
   tb.shiftDays.push({podId:podId, dateKey:dateKey, start:start, end:end});
   dbWrite('setting a summer shift\'s times for one day', function(){ return supabaseClient.from('term_break_shift_days').upsert({
-    term_break_id:tb.id, pod_id:podId, the_date:dateKey, start_min:start, end_min:end
+    term_break_id:tb.id, pod_id:podId, the_date:dateKey, start_min:start, end_min:end, unassigned:false
+  }, {onConflict:'term_break_id,pod_id,the_date'}); });
+}
+// Nobody on this summer shift for one date (Dec 2026, per Allie: "i still need to be able to unassign the
+// staff for that day"). Stored as that day's row with unassigned=true; "Back to usual" (clearTermBreakShiftDay) undoes it.
+function termBreakDayUnassigned(tb, podId, dateKey){ return (tb.shiftDays||[]).some(function(d){ return d.podId===podId && d.dateKey===dateKey && d.unassigned; }); }
+function setTermBreakShiftDayUnassigned(tb, podId, dateKey){
+  tb.shiftDays=(tb.shiftDays||[]).filter(function(d){ return !(d.podId===podId && d.dateKey===dateKey); });
+  tb.shiftDays.push({podId:podId, dateKey:dateKey, start:tb.morningStart, end:tb.morningEnd, unassigned:true});
+  dbWrite('unassigning a summer shift for one day', function(){ return supabaseClient.from('term_break_shift_days').upsert({
+    term_break_id:tb.id, pod_id:podId, the_date:dateKey, start_min:tb.morningStart, end_min:tb.morningEnd, unassigned:true
   }, {onConflict:'term_break_id,pod_id,the_date'}); });
 }
 function clearTermBreakShiftDay(tb, podId, dateKey){
@@ -1283,6 +1294,7 @@ function termBreakPickBestPod(termBreak, weekday, dateKey, start, duration){
     const podId=order[i].id;
     const instructorId=termBreakCoverageFor(termBreak, podId, weekday);
     if(!instructorId || instructorAwayOn(instructorId, dateKey)) continue; // away (Dec 2026)
+    if(termBreakDayUnassigned(termBreak, podId, dateKey)) continue; // unassigned that day (Dec 2026)
     if(podCapacityBlocked(podId, dateKey, {start, duration})) continue;
     return {podId:podId, instructorId:instructorId};
   }
@@ -1297,6 +1309,7 @@ function termBreakOpenSeatsAt(termBreak, weekday, dateKey, blockStart, blockLen)
   pods.forEach(function(pod){
     const who=termBreakCoverageFor(termBreak, pod.id, weekday);
     if(!who || instructorAwayOn(who, dateKey)) return; // away (Dec 2026)
+    if(termBreakDayUnassigned(termBreak, pod.id, dateKey)) return; // unassigned that day (Dec 2026)
     staffed++;
     const peak=peakInWindow(pod.id, dateKey, blockStart, blockEnd);
     seats += Math.max(0, podCapacity(pod.id)-peak);
@@ -8197,6 +8210,7 @@ function renderCoverageGrid(weekDates){
       const tbDay=termBreakOn(d);
       if(tbDay){
         if(isClosedDate(d)){ html+='<td class="small muted">Closed</td>'; return; }
+        if(termBreakDayUnassigned(tbDay, pod.id, dk)){ html+=summerUnassignedCellHtml(pod.id, dk); return; }
         const sh=termBreakShiftOn(tbDay, pod.id, d);
         if(!sh){ html+='<td class="small muted" title="No summer shift on this Pod — assign summer instructors on the Summer tab">— ☀️</td>'; return; }
         const si=findInstructor(sh.instructorId);
@@ -9495,12 +9509,13 @@ function renderSummerShiftTimesPanel(){
     +weeks.map(function(m,i){ return '<button class="btn sm'+(i===wi?' primary':' ghost')+'" onclick="setSummerShiftWeek('+i+')">Week of '+fmtShort(m)+'</button>'; }).join('')
     +'<button class="btn sm" style="margin-left:auto" onclick="fitSummerWeekToBookings('+wi+')" title="Set every shift this week to start when its first student arrives and finish when its last one leaves">Fit this week to placed students</button>'
   +'</div>';
-  const podsOn=pods.filter(function(p){ return dates.some(function(d){ return termBreakShiftOn(tb, p.id, d); }); });
+  const podsOn=pods.filter(function(p){ return dates.some(function(d){ return termBreakShiftOn(tb, p.id, d) || termBreakDayUnassigned(tb, p.id, toKey(d)); }); });
   if(!podsOn.length){ return html+'<div class="empty-note">No Pods have an instructor this week yet — assign them in the grid above.</div></div>'; }
   html+='<div style="overflow-x:auto"><table><tr><th>Pod</th>'+dates.map(function(d){ return '<th>'+WEEKDAY_KEYS[(d.getDay()+6)%7]+' '+d.getDate()+'</th>'; }).join('')+'</tr>';
   podsOn.forEach(function(p){
     html+='<tr><td><b>'+p.name+'</b></td>'+dates.map(function(d){
       if(isClosedDate(d)) return '<td class="small muted">Closed</td>';
+      if(termBreakDayUnassigned(tb, p.id, toKey(d))) return summerUnassignedCellHtml(p.id, toKey(d));
       const sh=termBreakShiftOn(tb, p.id, d);
       if(!sh) return '<td class="small muted">—</td>';
       const span=termBreakBookedSpan(p.id, toKey(d));
@@ -9574,6 +9589,30 @@ function saveSummerShiftForm(){
   state.summerShiftForm=null;
   render();
 }
+// Unassigned for one day (Dec 2026): from the summer shift pop-up, and undone by clicking the cell.
+function summerUnassignedCellHtml(podId, dateKey){
+  return '<td style="cursor:pointer;color:var(--danger)" onclick="restoreSummerShiftDay(\''+podId+'\',\''+dateKey+'\')" title="Nobody on this shift this day — click to put the usual instructor back">Unassigned ☀️ · this day</td>';
+}
+function unassignSummerShiftDay(){
+  const f=state.summerShiftForm, tb=summerBreakForBooking(true); if(!f || !tb) return;
+  const pod=findPod(f.podId), sh=termBreakShiftOn(tb, f.podId, new Date(f.dateKey));
+  const instr=sh? findInstructor(sh.instructorId) : null;
+  const placed=termBreakBookedSpan(f.podId, f.dateKey).count;
+  if(!confirm('Take '+(instr? instr.name : 'the instructor')+' off '+pod.name+' on '+fmtLong(new Date(f.dateKey))+'?\n\nNobody will be on this shift that day, and no new summer bookings will go into it.'+(placed? '\n\n'+placed+' student'+(placed===1?' is':'s are')+' already placed here that day — move them on the Today tab (Section/Pod seating for that day).' : '')+'\n\nThe usual roster for other days doesn\'t change.')) return;
+  setTermBreakShiftDayUnassigned(tb, f.podId, f.dateKey);
+  toast(pod.name+' is unassigned on '+fmtShort(new Date(f.dateKey))+'.'+(placed? ' '+placed+' placed student'+(placed===1?' needs':'s need')+' moving.' : ''), 7000);
+  state.summerShiftForm=null;
+  render();
+}
+function restoreSummerShiftDay(podId, dateKey){
+  const tb=termBreakOn(new Date(dateKey)); if(!tb) return;
+  const pod=findPod(podId), wd=WEEKDAY_KEYS[(new Date(dateKey).getDay()+6)%7];
+  const who=findInstructor(termBreakCoverageFor(tb, podId, wd));
+  if(!confirm('Put '+(who? who.name : 'the usual instructor')+' back on '+pod.name+' on '+fmtLong(new Date(dateKey))+', at the usual times?')) return;
+  clearTermBreakShiftDay(tb, podId, dateKey);
+  toast(pod.name+' on '+fmtShort(new Date(dateKey))+' is back to normal.');
+  render();
+}
 function resetSummerShiftDay(){
   const f=state.summerShiftForm, tb=summerBreakForBooking(true); if(!f || !tb) return;
   clearTermBreakShiftDay(tb, f.podId, f.dateKey);
@@ -9602,6 +9641,7 @@ function renderSummerShiftModal(){
   html+='<div style="display:flex;gap:8px;margin-top:14px;flex-wrap:wrap">'
     +'<button class="btn sm ghost" onclick="useBookedTimesForSummerShift()">Use placed students\' times</button>'
     +(sh.source==='day'? '<button class="btn sm ghost" onclick="resetSummerShiftDay()">Back to usual times</button>' : '')
+    +'<button class="btn sm danger" onclick="unassignSummerShiftDay()">Unassign for this day</button>'
     +'<span style="flex:1"></span>'
     +'<button class="btn ghost" onclick="closeSummerShiftForm()">Cancel</button>'
     +'<button class="btn primary" onclick="saveSummerShiftForm()">Save</button>'
@@ -14773,7 +14813,7 @@ function fetchTermBreaksGroup(){
     fetchTablePaginated('term_break_coverage','term_break_id,pod_id,weekday,instructor_id,start_min,end_min')
       .catch(function(){ return fetchTablePaginated('term_break_coverage','term_break_id,pod_id,weekday,instructor_id'); }),
     fetchTablePaginated('instructor_summer_availability','instructor_id,term_break_id,weekdays,away_dates,note,updated_at'), // Nov 2026
-    fetchTablePaginated('term_break_shift_days','term_break_id,pod_id,the_date,start_min,end_min').catch(function(){ return []; }),
+    fetchTablePaginated('term_break_shift_days','term_break_id,pod_id,the_date,start_min,end_min,unassigned').catch(function(){ return []; }),
   ]).then(function(t){
     const [termBreakRows,termBreakCoverRows,summerRows,shiftDayRows]=t;
     summerAvail=summerRows.map(function(r){ return {instructorId:r.instructor_id, termBreakId:r.term_break_id, weekdays:r.weekdays||[], awayDates:r.away_dates||[], note:r.note||'', updatedAt:r.updated_at? new Date(r.updated_at) : null}; });
@@ -14788,7 +14828,7 @@ function fetchTermBreaksGroup(){
         }
       });
       const shiftDays=(shiftDayRows||[]).filter(function(d){ return d.term_break_id===r.id; })
-        .map(function(d){ return {podId:d.pod_id, dateKey:d.the_date, start:d.start_min, end:d.end_min}; });
+        .map(function(d){ return {podId:d.pod_id, dateKey:d.the_date, start:d.start_min, end:d.end_min, unassigned:!!d.unassigned}; });
       return {id:r.id, label:r.label, startDate:new Date(r.start_date), endDate:new Date(r.end_date), morningStart:r.morning_start, morningEnd:r.morning_end, visibleToParents:!!r.visible_to_parents, coverage:coverage, coverageTimes:coverageTimes, shiftDays:shiftDays};
     });
   });
