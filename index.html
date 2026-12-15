@@ -13420,6 +13420,8 @@ function termBreakPlanDates(tb, studentId){
   }
   return out;
 }
+// Any summer shift that day (an instructor rostered and not away) — "Full" vs "Unavailable" (Dec 2026).
+function termBreakDayStaffed(tb, weekday, dateKey){ return termBreakOpenSeatsAt(tb, weekday, dateKey, tb.morningStart, START_STEP).staffed>0; }
 function termBreakPlanOpenStarts(tb, weekday, dateKey, duration){
   return termBreakPossibleStarts(tb, duration).filter(function(st){ return termBreakOpenSeatsAt(tb, weekday, dateKey, st, duration).seats>0; });
 }
@@ -13435,13 +13437,13 @@ function fillTermBreakPlanWeekday(){
   const tb=termBreaks.find(function(t){ return t.id===f.termBreakId; }); if(!tb) return;
   if(f.fillStart===''){ f.error='Choose a time to fill in.'; render(); return; }
   const st=Number(f.fillStart);
-  let filled=0, full=0;
+  let filled=0, full=0, unstaffed=0;
   termBreakPlanDates(tb, f.studentId).forEach(function(d){
     if(d.booked || d.weekday!==f.fillWeekday) return;
-    if(termBreakPlanOpenStarts(tb, d.weekday, d.dateKey, f.duration).indexOf(st)>=0){ f.picks[d.dateKey]=st; filled++; } else full++;
+    if(termBreakPlanOpenStarts(tb, d.weekday, d.dateKey, f.duration).indexOf(st)>=0){ f.picks[d.dateKey]=st; filled++; } else if(termBreakDayStaffed(tb, d.weekday, d.dateKey)) full++; else unstaffed++;
   });
   f.error='';
-  toast(filled? 'Filled '+filled+' '+f.fillWeekday+(filled===1?'':'s')+' at '+minToLabel(st)+'.'+(full? ' '+full+' unavailable at that time.' : '') : 'That time isn\'t open on any '+f.fillWeekday+'.');
+  toast(filled? 'Filled '+filled+' '+f.fillWeekday+(filled===1?'':'s')+' at '+minToLabel(st)+'.'+(full? ' '+full+' already full at that time.' : '')+(unstaffed? ' '+unstaffed+' unavailable (no staff).' : '') : 'That time isn\'t open on any '+f.fillWeekday+'.');
   render();
 }
 function confirmTermBreakPlan(){
@@ -13517,7 +13519,7 @@ function renderTermBreakPlanModal(){
       html+='<div style="display:flex;justify-content:space-between;align-items:center;gap:10px;padding:3px 0;border-bottom:1px solid var(--border)"><div>'+(cur!=null? '<b>'+label+'</b>' : label)+'</div>'
         +(opens.length? '<select style="width:auto;margin:0;padding:4px 8px" onchange="setTermBreakPlanPick(\''+d.dateKey+'\',this.value)"><option value="">Select time</option>'
             +opens.map(function(st){ return '<option value="'+st+'"'+(st===cur?' selected':'')+'>'+minToLabel(st)+'</option>'; }).join('')+'</select>'
-          : '<span class="small muted">Unavailable</span>') // was "Full" — Dec 2026, per Allie (also covers days with no summer roster, e.g. Miranda's Fridays)
+          : '<span class="small muted">'+(termBreakDayStaffed(tb, d.weekday, d.dateKey)? 'Full' : 'Unavailable')+'</span>') // Dec 2026, per Allie: no staff that day = "Unavailable"; staffed but no seats = "Full"
       +'</div>';
     });
     html+='</div>';
