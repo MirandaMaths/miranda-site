@@ -5326,7 +5326,7 @@ function renderMoveModal(){
   let html='<div class="overlay" onclick="if(event.target===this) closeMoveForm()"><div class="modal">';
   html+='<h3>'+(currentLabel? 'Move '+student.name+' to a different Pod' : 'Assign '+student.name+' to a Pod')+'</h3>';
   html+='<p>'+(currentLabel? 'Currently in '+currentLabel : 'Currently unassigned — no Pod could be found for this session when it was created')+', '+rangeLabel(sess.start,sess.duration)+' on '+fmtShort(sess.date)+'. The instructor shown for this session updates automatically to whoever covers the new Pod at this time.</p>';
-  const onlineChoices=instructorsOnShift(weekday, sess.start, sess.duration, sess.date).filter(function(instr){ return !(sess.online && instr.id===sess.instructorId); });
+  const onlineChoices=(sess.online || student.onlineOk)? instructorsOnShift(weekday, sess.start, sess.duration, sess.date).filter(function(instr){ return !(sess.online && instr.id===sess.instructorId); }) : []; // Online only for kids set up for it (Dec 2026)
   // Same-day moves are allowed to exceed the 1:8 ratio (see movePodSession()) — this dropdown only
   // disables/marks a Pod "full" when the move would actually be refused, i.e. for a future date.
   const isTodayMove=dateKey===toKey(simNow());
@@ -5774,7 +5774,7 @@ function openSlotsForCreditHere(credit, weekOff, excludeSessionId){
           opts.push({date, start, duration, podId:podId||null, online:false, instructorId:cov? cov.primaryInstructorId : null});
           return;
         }
-        if(ratioHasRoomActual(dateKey, start, duration, true)){
+        if(student.onlineOk && ratioHasRoomActual(dateKey, start, duration, true)){
           const onShift=instructorsOnShift(weekday, start, duration, date);
           const onlineInstr=onShift.find(function(instr){ return !instructorOnlineBlocked(instr.id, dateKey, start, duration); }) || onShift[0];
           if(onlineInstr) opts.push({date, start, duration, podId:null, online:true, instructorId:onlineInstr.id});
@@ -7175,7 +7175,7 @@ function saveNewStudent(){
 // edit here; "reassign parent" covers the other half of "who this student belongs to".
 function openEditStudentForm(studentId){
   const student=findStudent(studentId);
-  state.editStudentForm={studentId, name:student.name, year:student.year, parentId:student.parentId, location:studentLocation(student), error:''};
+  state.editStudentForm={studentId, name:student.name, year:student.year, parentId:student.parentId, location:studentLocation(student), onlineOk:!!student.onlineOk, error:''};
   render();
 }
 function closeEditStudentForm(){ state.editStudentForm=null; render(); }
@@ -7235,8 +7235,9 @@ function saveEditStudent(){
     }
     refreshParentStudentIds();
   }
+  student.onlineOk=!!f.onlineOk;
   dbWrite('editing student details', function(){ return supabaseClient.from('students').update({
-    name:student.name, year:student.year, base_year:student.baseYear, year_baseline:student.yearBaseline, parent_id:student.parentId
+    name:student.name, year:student.year, base_year:student.baseYear, year_baseline:student.yearBaseline, parent_id:student.parentId, online_ok:student.onlineOk
   }).eq('id', student.id); });
   toast(student.name+'\'s details updated'+(parentChanged? ' — now under '+findParent(student.parentId).name : '')+'.');
   state.editStudentForm=null;
@@ -9069,7 +9070,7 @@ function regularSeatingRowHtml(r, weekday){
     +'</td><td>'+yearLabel(r.student.year)+'</td><td>'+rangeLabel(r.start, r.duration)+'</td>'
     +'<td><select onchange="setPermanentStudentLocation(\''+r.student.id+'\',\''+weekday+'\',\''+r.dayKey+'\','+r.start+',this.value)">'
       +'<option value=""'+(r.location===''?' selected':'')+'>Unassigned</option>'
-      +locationOptionsHtml(weekday, r.dayKey, r.start, r.duration, r.location, r.sessionId)
+      +locationOptionsHtml(weekday, r.dayKey, r.start, r.duration, r.location, r.sessionId, r.student.id)
     +'</select></td>'
     +'<td>'+(!r.label? '' : badgeCls? '<span class="badge '+badgeCls+'">'+r.label+'</span>' : '<span class="small muted">'+r.label+'</span>')+'</td></tr>';
 }
@@ -10574,11 +10575,16 @@ function sessionLocationValue(sess){ return sess.online? ('online:'+sess.instruc
 // instructorsOnShift()); nothing is ever disabled here (same "pick freely, capacity enforced on
 // confirm" convention pods already use), except where the caller wants otherwise (see renderMoveModal,
 // which does still disable a full choice).
-function locationOptionsHtml(weekday, dateKey, start, duration, selectedValue, excludeSessionId){
+function locationOptionsHtml(weekday, dateKey, start, duration, selectedValue, excludeSessionId, studentId){
   let html=pods.map(function(p){
     return '<option value="'+p.id+'"'+(selectedValue===p.id?' selected':'')+'>'+podOptionLabel(p, weekday, dateKey, start, duration)+'</option>';
   }).join('');
-  const onlineInstrs=instructorsOnShift(weekday, start, duration, new Date(dateKey));
+  // Online only for kids set up for it ("Can have online lessons" on their details, Dec 2026), or a
+  // session that's already Online. The student comes from the session, or the booking's chosen kid.
+  const sx=excludeSessionId? findSession(excludeSessionId) : null;
+  const st=findStudent(studentId || (sx && sx.studentId));
+  const allowOnline = String(selectedValue||'').indexOf('online:')===0 || !!(st && st.onlineOk);
+  const onlineInstrs=allowOnline? instructorsOnShift(weekday, start, duration, new Date(dateKey)) : [];
   if(onlineInstrs.length){
     html+='<optgroup label="Online">'+onlineInstrs.map(function(instr){
       const val='online:'+instr.id;
@@ -10659,7 +10665,7 @@ function renderBookingModal(){
       +'</select></div></div>';
   html+='<label>Pod</label><select onchange="setBookingLocation(this.value)">'
       +'<option value=""'+(f.location===''?' selected':'')+'>Unassigned</option>'
-      +locationOptionsHtml(weekday, b.dateKey, f.start||0, f.duration, f.location)
+      +locationOptionsHtml(weekday, b.dateKey, f.start||0, f.duration, f.location, null, f.studentId)
       +'</select>';
 
   const tbBook = (!credit && student)? termBreakOn(date) : null;
@@ -11740,6 +11746,10 @@ function renderEditStudentModal(){
       ? 'Only '+escapeHtml(mainName)+'\'s times are offered.'+(studentLocation(student)!=='main'? ' Any regular days at '+escapeHtml(locationName(studentLocation(student)))+' move back to '+escapeHtml(mainName)+'.' : '')
       : 'Both rooms\' times are offered for make-ups. Set which room each regular day is in with "Edit schedule".')+'</p>';
   }
+  // Online lessons (Dec 2026, per Allie: "i dont want just anyone to be able to book an online lesson,
+  // just those who have been set up to do so").
+  html+='<label style="display:flex;align-items:center;gap:6px;cursor:pointer;margin-top:10px"><input type="checkbox" style="width:auto;margin:0"'+(f.onlineOk?' checked':'')+' onchange="setEditStudentField(\x27onlineOk\x27, this.checked)"/> 💻 Can have online lessons</label>';
+  html+='<p class="small muted" style="margin-top:2px">Only kids ticked here are offered Online — when parents pick a make-up or new time, and in front desk\x27s Pod pickers.</p>';
   html+='<p class="small muted" style="margin-top:-6px">For their regular day/time schedule, use "Edit schedule" instead; for a frequency change or stopping, use "Stop / change plan" — both apply from a chosen date rather than right away.</p>';
   html+=renderGuardiansSection(student, f);
   if(f.error) html+='<div class="banner danger">'+f.error+'</div>';
@@ -12034,12 +12044,13 @@ function renderStudentPodModal(){
   if(f.error) html+='<div class="banner danger">'+f.error+'</div>';
   html+='<label>Pod</label><select onchange="setStudentPodField(\'location\',this.value)"><option value=""'+(f.location===''?' selected':'')+'>Auto-assign (default)</option>'
     +pods.map(function(p){ return '<option value="'+p.id+'"'+(p.id===f.location?' selected':'')+'>'+p.name+'</option>'; }).join('')
+    +((student.onlineOk || String(f.location).indexOf('online:')===0)? (''
     +'<optgroup label="Online">'
       +instructors.filter(function(i){ return i.active!==false; }).slice().sort(function(a,b){ return a.name.localeCompare(b.name); }).map(function(i){
         const val='online:'+i.id;
         return '<option value="'+val+'"'+(val===f.location?' selected':'')+'>Online — '+i.name+'</option>';
       }).join('')
-    +'</optgroup>'
+    +'</optgroup>') : '')
     +'</select>';
   html+='<p class="small muted" style="margin-top:-6px">An Online pin only actually takes for a given occurrence if that instructor is on shift and under the combined ratio at the time — same "pinned, no fallback" rule a Pod pin already follows: infeasible just leaves that occurrence unassigned rather than picking something else.</p>';
   html+='<label>Applies to</label><select onchange="setStudentPodField(\'weekday\',this.value)"><option value=""'+(!f.weekday?' selected':'')+'>Every day</option>'
@@ -14676,7 +14687,7 @@ function fetchPodDayOverridesGroup(){
 function fetchStudentsGroup(){
   const mySeq=nextGroupSeq('students');
   return Promise.all([
-    fetchTablePaginated('students','id,parent_id,name,year,base_year,year_baseline,duration,sessions_per_week,notes,start_date,stopped_from,held_until,held_new_parent,location'),
+    fetchTablePaginated('students','id,parent_id,name,year,base_year,year_baseline,duration,sessions_per_week,notes,start_date,stopped_from,held_until,held_new_parent,location,online_ok'),
     fetchTablePaginated('student_recurring_slots','student_id,weekday,start_min,location'),
     fetchTablePaginated('student_holds','id,student_id,start_date,end_date,note,credits_issued'),
     fetchTablePaginated('student_pod_assignments','id,student_id,pod_id,effective_from,weekday,online,instructor_id'),
@@ -14688,7 +14699,7 @@ function fetchStudentsGroup(){
     const [studentRows,slotRows,holdRows,podAssignRows,planChangeRows,planChangeRecurRows,guardianRows]=t;
     studentGuardians=guardianRows.map(function(g){ return {studentId:g.student_id, parentId:g.parent_id, receivesEmails:g.receives_emails!==false, canManage:g.can_manage!==false}; });
     students=studentRows.map(function(r){ return {
-      id:r.id, parentId:r.parent_id, name:r.name, year:r.year, baseYear:r.base_year, yearBaseline:r.year_baseline, location:r.location||null,
+      id:r.id, parentId:r.parent_id, name:r.name, year:r.year, baseYear:r.base_year, yearBaseline:r.year_baseline, location:r.location||null, onlineOk:!!r.online_ok,
       duration:r.duration, sessionsPerWeek:r.sessions_per_week, startDate: r.start_date? new Date(r.start_date) : null,
       // Read back in Oct 2026 — applyPlanChanges() now persists a stop once it takes effect, but this
       // was never loaded at all, so isStudentInactive() only ever held for the one tab that happened to
