@@ -13441,7 +13441,7 @@ function fillTermBreakPlanWeekday(){
     if(termBreakPlanOpenStarts(tb, d.weekday, d.dateKey, f.duration).indexOf(st)>=0){ f.picks[d.dateKey]=st; filled++; } else full++;
   });
   f.error='';
-  toast(filled? 'Filled '+filled+' '+f.fillWeekday+(filled===1?'':'s')+' at '+minToLabel(st)+'.'+(full? ' '+full+' already full at that time.' : '') : 'That time isn\'t open on any '+f.fillWeekday+'.');
+  toast(filled? 'Filled '+filled+' '+f.fillWeekday+(filled===1?'':'s')+' at '+minToLabel(st)+'.'+(full? ' '+full+' unavailable at that time.' : '') : 'That time isn\'t open on any '+f.fillWeekday+'.');
   render();
 }
 function confirmTermBreakPlan(){
@@ -13517,7 +13517,7 @@ function renderTermBreakPlanModal(){
       html+='<div style="display:flex;justify-content:space-between;align-items:center;gap:10px;padding:3px 0;border-bottom:1px solid var(--border)"><div>'+(cur!=null? '<b>'+label+'</b>' : label)+'</div>'
         +(opens.length? '<select style="width:auto;margin:0;padding:4px 8px" onchange="setTermBreakPlanPick(\''+d.dateKey+'\',this.value)"><option value="">Select time</option>'
             +opens.map(function(st){ return '<option value="'+st+'"'+(st===cur?' selected':'')+'>'+minToLabel(st)+'</option>'; }).join('')+'</select>'
-          : '<span class="small muted">Full</span>')
+          : '<span class="small muted">Unavailable</span>') // was "Full" — Dec 2026, per Allie (also covers days with no summer roster, e.g. Miranda's Fridays)
       +'</div>';
     });
     html+='</div>';
