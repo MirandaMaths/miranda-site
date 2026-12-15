@@ -488,9 +488,45 @@ function applyRoleScope(){
   setLocationScope('all');
 }
 function setFrontLocation(loc){ state.location=loc; render(); }
+// One page for every room (Dec 2026, per Allie: "i dont want esms to be separate from miranda. I want
+// to be able to see it all on one page"). Front desk no longer switches rooms with tabs: the room-by-
+// room parts of Today and Schedule (who's here, the coverage grid, seating, availability, rosters,
+// headcount) are drawn once per room, one under the other, each with the room's name. Everything else
+// on the page works in the main room, as the Miranda tab always did (it already lists every child).
+// A click inside a room's part first switches the app to that room (roomCtx) so whatever it opens —
+// a booking, a move, a check-in — works on that room's Sections and ratio. A pop-up only appears
+// under the room that opened it.
+function roomCtx(loc){
+  if(!LOCATIONS) return;
+  state.location=loc;
+  setLocationScope(loc);
+  clearRatioCache();
+}
+function prefixRoomHandlers(html, loc){
+  return html.replace(/(\son(?:click|change|input|submit|keydown|keyup)=")(?!roomCtx\()/g, '$1roomCtx(\''+loc+'\');');
+}
+function stripOverlays(html){
+  if(html.indexOf('class="overlay')<0 || typeof document==='undefined') return html;
+  const t=document.createElement('template');
+  t.innerHTML=html;
+  t.content.querySelectorAll('.overlay').forEach(function(o){ o.remove(); });
+  return t.innerHTML;
+}
+// fn() is drawn once per room; extraFor(loc) can add buttons beside that room's name.
+function roomBlocks(fn, extraFor){
+  if(!LOCATIONS) return fn();
+  const active=state.location||'main';
+  return LOCATIONS.map(function(l){
+    let h=withLocation(l.id, fn);
+    if(l.id!==active) h=stripOverlays(h);
+    const extra=extraFor? withLocation(l.id, function(){ return extraFor(l.id) || ''; }) : '';
+    return prefixRoomHandlers('<div class="room-block" style="margin:10px 0 14px"><div style="display:flex;align-items:center;gap:8px;margin-bottom:6px"><b style="font-size:15px">📍 '+escapeHtml(l.name)+'</b>'+extra+'</div>'+h+'</div>', l.id);
+  }).join('');
+}
 function locationTabsHtml(){
   if(!LOCATIONS) return '';
   const role=currentUser? currentUser.role : state.role;
+  if(role==='staff') return ''; // every room on one page now (see roomBlocks)
   if(role!=='staff') return '';
   const cur=state.location||'main';
   return '<div class="tabs" style="margin-top:14px">'+LOCATIONS.map(function(l){
@@ -5660,10 +5696,26 @@ function openSlotsForCreditHere(credit, weekOff, excludeSessionId){
       if(date < new Date(todayKey)) continue;
       if(toKey(date)>expiryKey) continue; // past the credit's expiry
       if(isClosedDate(date)) continue; // centre's closed this day — never offer it as a make-up slot
-      if(termBreakOn(date)) continue; // summer hours — booked from the Summer tab instead
       if(sameDayCutoffPassed && toKey(date)===todayKey) continue; // past 10am — today's no longer offered
       const weekday=WEEKDAY_KEYS[i];
       const dateKey=toKey(date);
+      // Summer days (Dec 2026, per Allie: "they should absolutely be able to book regular sessions as
+      // summer sessions, and vice versa. session is a session, just different centre trading times"):
+      // a make-up credit books a summer-hours time like any other, seated the way summer bookings are
+      // (termBreakPickBestPod), with summer's 4pm-the-day-before cutoff. It's a make-up, so it doesn't
+      // use up any of the child's summer allowance.
+      const tbDay=termBreakOn(date);
+      if(tbDay){
+        if(!tbDay.visibleToParents && !actingAsFrontDesk()) continue;
+        if(!summerChangeOpen(dateKey)) continue;
+        termBreakPossibleStarts(tbDay, duration).forEach(function(start){
+          if(studentOverlapClash(student.id, dateKey, start, duration, excludeSessionId||null)) return;
+          if(excludeSessionId){ const cur=findSession(excludeSessionId); if(cur && toKey(cur.date)===dateKey && cur.start===start) return; }
+          const pick=termBreakPickBestPod(tbDay, weekday, dateKey, start, duration);
+          if(pick) opts.push({date, start, duration, podId:pick.podId, online:false, instructorId:pick.instructorId});
+        });
+        continue;
+      }
       possibleStarts(duration).forEach(function(start){
         if(studentOverlapClash(student.id, dateKey, start, duration, excludeSessionId||null)) return;
         if(excludeSessionId){ const cur=findSession(excludeSessionId); if(cur && toKey(cur.date)===dateKey && cur.start===start) return; } // rescheduling: not its own current time
@@ -5696,7 +5748,16 @@ function bookSlot(creditId, dateKey, start, duration, podId, instructorId, onlin
   const student=findStudent(credit.studentId);
   // Rare race — someone else took the last place between opening the picker and clicking Book.
   // Re-checked against the centre-wide ratio (Oct 2026), same rule the picker used.
-  if(!ratioHasRoomActual(dateKey, Number(start), Number(duration), !!online)){
+  const tbDay=termBreakOn(new Date(dateKey)); // summer day: summer seating decides (see openSlotsForCreditHere)
+  if(tbDay){
+    const wd=WEEKDAY_KEYS[(new Date(dateKey).getDay()+6)%7];
+    online=false;
+    if(!podId || podCapacityBlocked(podId, dateKey, {start:Number(start), duration:Number(duration)})){ // the Section offered filled up: try another
+      const pick=termBreakPickBestPod(tbDay, wd, dateKey, Number(start), Number(duration));
+      if(!pick){ toast("That time just filled up — refresh and pick another time."); return; }
+      podId=pick.podId; instructorId=pick.instructorId;
+    }
+  } else if(!ratioHasRoomActual(dateKey, Number(start), Number(duration), !!online)){
     toast("That time just filled up — refresh and pick another time.");
     return;
   }
@@ -9563,6 +9624,9 @@ function renderStaff(){
   const closure=closedDayFor(selectedDate);
 
   const tab=FRONT_TABS.some(function(t){ return t.id===state.frontTab; })? state.frontTab : 'today';
+  // Every room on one page (Dec 2026, see roomBlocks): the page itself works in the main room; only
+  // the pop-ups below use the room that opened them.
+  if(LOCATIONS) setLocationScope('main');
   let html=renderFrontTabsBar(tab);
 
   if(tab==='today'){
@@ -9571,7 +9635,7 @@ function renderStaff(){
     html+=renderCheckInSearchPanel();
     html+=renderCoverageRequestsPanel();
     html+=renderEnrollmentRequestsPanel();
-    html+=renderCheckedInPanel();
+    html+=roomBlocks(renderCheckedInPanel);
     html+=renderClosedDaysPanel();
 
     // The day-by-day coverage grid — week selector, day picker, +Book a session, the live/one-off-
@@ -9594,7 +9658,9 @@ function renderStaff(){
 
     if(closure){ html+='<div class="banner danger">Centre closed this day — "'+closure.label+'". Nothing can be booked here; anything already scheduled was cancelled and credited when this closure was added.</div>'; }
 
-    html+=renderCoverageGrid(weekDates);
+    html+=roomBlocks(function(){ return renderCoverageGrid(weekDates); }, function(loc){
+      return (loc==='main' || isPast || closure)? '' : '<button class="btn sm" onclick="openBooking(null,\''+dayKey+'\')">+ Book a session here</button>';
+    });
 
     html+='</div>'; // closes the Schedule card opened by sectionOpen('schedule', ...) above.
 
@@ -9609,7 +9675,7 @@ function renderStaff(){
       const seatingWeekdayToday=WEEKDAY_KEYS[(new Date(dayKey).getDay()+6)%7];
       html+=sectionOpen('daySeating','Pod seating — '+fmtLong(new Date(dayKey)))
         +'<p class="small muted">Everyone expected on this day, including make-ups. Cancelled sessions aren\'t shown. Moving someone here changes this day only; to change where they sit every week, use Pod seating on the Schedule tab.</p>'
-        +(WEEKDAY_KEYS.indexOf(seatingWeekdayToday)>=0? renderPodSummaryStrip(dayKey, seatingWeekdayToday) : '<div class="empty-note">No sessions on weekends.</div>')
+        +(WEEKDAY_KEYS.indexOf(seatingWeekdayToday)>=0? roomBlocks(function(){ return renderPodSummaryStrip(dayKey, seatingWeekdayToday); }) : '<div class="empty-note">No sessions on weekends.</div>')
         +'</div>';
     }
     html+=renderCheckedOutTodayPanel(); // bottom of Today (Nov 2026)
@@ -9619,11 +9685,11 @@ function renderStaff(){
     // under it has since moved on to the Today tab (see the tab==='today' branch above) — Schedule is
     // left with the planning tools (Availability lookup, the static rostered-shifts grid, Waitlist)
     // and Pod seating, the kids' side of scheduling.
-    html+=renderAvailabilityLookup();
+    html+=roomBlocks(renderAvailabilityLookup);
 
     html+=sectionOpen('rosteredShifts','Regular rostered shifts')
       +'<p class="small muted">The standing weekly pattern, ignoring any one-off swap or single-day change — click a cell to make an ongoing change (same editor as the "Assign" button below), effective from whichever date you choose.</p>'
-      +renderRosteredShiftsGrid()
+      +roomBlocks(renderRosteredShiftsGrid)
       +'</div>';
 
     html+=sectionOpen('expectedHeadcount','Expected headcount',
@@ -9632,7 +9698,7 @@ function renderStaff(){
           +'<button class="btn sm'+(state.expectedHeadcountWeekOffset===1?' primary':'')+'" onclick="setExpectedHeadcountWeek(1)">Next week</button>'
         +'</div>')
       +'<p class="small muted">How many kids are expected to physically be in the centre, in 15-min slots across the afternoon — real dates for this week or next, all 5 days from the same calendar week. Online sessions aren\'t counted here.</p>'
-      +renderExpectedHeadcountGrid()
+      +roomBlocks(renderExpectedHeadcountGrid)
       +'</div>';
 
     html+=renderWaitlistPanel();
@@ -9656,7 +9722,7 @@ function renderStaff(){
     }).join('')+'</div>';
     html+=sectionOpen('podSeating','Pod seating — permanent changes', seatingDaypickerHtml)
       +'<p class="small muted">Every regular '+seatingWeekday+' student and where they sit, from today onward. Move someone here and it sticks for every '+seatingWeekday+' from now on. Kids who are on hold, away or cancelled for the next one are still listed (with a note) because they keep their seat, and kids who haven\'t started yet are greyed out with their start date. Make-ups and one-off extra sessions aren\'t listed — sort those on the Today tab.</p>'
-      +renderRegularSeating(seatingWeekday)
+      +roomBlocks(function(){ return renderRegularSeating(seatingWeekday); })
       +'</div>';
   } else if(tab==='students'){
     html+=renderStudentsPanel();
@@ -9693,6 +9759,10 @@ function renderStaff(){
     html+=renderTermBreakPlanModal();
     html+=renderTermBreakEditModal(); // Edit time (Nov 2026)
   }
+
+  // Every room on one page: clicks outside a room's own part work in the main room, and the pop-ups
+  // below use whichever room opened them.
+  if(LOCATIONS){ html=prefixRoomHandlers(html, 'main'); setLocationScope(state.location||'main'); }
 
   // Modals always render regardless of which tab is active — every one of these is only ever
   // opened from an action on whichever tab is currently showing, and the full-screen overlay they
@@ -13130,7 +13200,11 @@ function renderParentSummerTab(parent){
         : '<button class="btn sm primary" '+(remaining<=0?'disabled':'')+' onclick="openTermBreakPlanForm(\''+sid+'\')">Book a single session</button>' // opens the planner: one day or many at once (Nov 2026)
         +'<button class="btn sm primary" '+((remaining<=0||atRecurringCap)?'disabled':'')+' onclick="openTermBreakRecurringForm(\''+sid+'\')">Add a recurring time</button>')
       +'</div></div>';
-    if(remaining<=0){ html+='<p class="small muted">No summer sessions left to book for '+student.name+' this period.</p>'; }
+    if(remaining<=0){
+      // Make-up credits book summer times too (Dec 2026) — point there when the allowance is used up.
+      const mk=credits.filter(function(c){ return c.studentId===sid && c.status==='available' && toKey(c.expiryDate)>=toKey(simNow()); }).length;
+      html+='<p class="small muted">No summer sessions left to book for '+student.name+' this period.'+(mk? ' '+student.name+' has '+mk+' make-up credit'+(mk===1?'':'s')+' — use them on the <b>My Schedule</b> tab to book more summer times.' : '')+'</p>';
+    }
 
     if(picks.length>0){
       html+='<div class="section-label">Recurring times</div>';
@@ -13713,17 +13787,10 @@ function renderSlotPicker(credit, rescheduleSessionId){
     +'<b style="flex:1;text-align:center">'+(week===0? 'This week' : week===1? 'Next week' : 'Week of '+fmtShort(monday))+'</b>'
     +'<button class="btn sm ghost" '+(week>=lastWeek?'disabled':'')+' onclick="setParentBookingWeek('+(week+1)+')">Later ›</button></div>';
   if(week===0 && sameDayMakeUpCutoffPassed()) html+='<div class="small muted" style="margin-bottom:6px">It\'s past 10:00am, so today isn\'t offered for a make-up.</div>';
-  // Dec 2026 (Joe Samra cancelled summer days for credits, then found no holiday times here): summer
-  // days are never offered as make-ups, so say so and point to the Summer Schedule tab instead.
-  let summerDays=0, summerTb=null;
-  for(let i=0;i<5;i++){ const d=addDays(monday,i); const tb=termBreakOn(d); if(tb && !isClosedDate(d)){ summerDays++; summerTb=tb; } }
-  if(summerDays){
-    const left=summerTb.visibleToParents? studentTermBreakRemaining(summerTb, credit.studentId) : 0;
-    const stu=findStudent(credit.studentId);
-    html+='<div class="banner info" style="margin-bottom:8px">Summer holiday days aren\'t shown here — make-up credits are used in term time. '
-      +(left>0? 'To book holiday program times, use the <b>Summer Schedule</b> tab'+(stu? ' ('+stu.name+' has '+left+' summer session'+(left===1?'':'s')+' left to book)' : '')+'. <button class="btn sm" onclick="setParentTab(\'summer\')">Go to Summer Schedule</button>' : 'Contact us if you need a holiday time.')
-      +'</div>';
-  }
+  // Summer weeks offer summer-hours times (Dec 2026) — say so, since they're mornings.
+  let summerTb=null;
+  for(let i=0;i<5 && !summerTb;i++){ const d=addDays(monday,i); summerTb=termBreakOn(d); }
+  if(summerTb) html+='<div class="small muted" style="margin-bottom:6px">☀️ Summer hours this week — times shown are during summer opening hours ('+minToLabel(summerTb.morningStart)+'–'+minToLabel(summerTb.morningEnd)+'), booked by 4pm the day before.</div>';
   if(opts.length===0) html+='<div class="empty-note">No open times this week — try '+(week<lastWeek? 'a later week.' : 'an earlier week.')+'</div>';
   const byDay={};
   opts.forEach(function(o){ const k=toKey(o.date); (byDay[k]=byDay[k]||[]).push(o); });
