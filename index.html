@@ -6011,6 +6011,52 @@ function saveDayOverride(){
   state.dayOverrideForm=null;
   render();
 }
+// Moving an instructor to another Pod for one date (Dec 2026, per Allie: "i need to be able to move
+// the pods instructors are set to in the schedule section in the today tab"). From a cell's one-off
+// editor: the instructor (and the times shown in the form) go onto the chosen Pod for that date only,
+// as one-off day changes on both Pods. Whoever was on the chosen Pod either swaps into the Pod being
+// left (keeping their own times) or comes off it, leaving the old Pod Unassigned. Booked kids follow
+// the new coverage, as with any one-off change.
+function putDayOverride(podId, dateKey, instructorId, start, end){
+  let ov=dayOverrideFor(podId, dateKey);
+  if(ov){
+    ov.instructorId=instructorId||null; ov.start=start; ov.end=end;
+    dbWrite('updating a one-off Pod day change', function(){ return supabaseClient.from('pod_day_overrides').update({
+      instructor_id:ov.instructorId, start_min:ov.start, end_min:ov.end
+    }).eq('id', ov.id); });
+  } else {
+    ov={id:newId()||('dov'+(nextDayOverrideId++)), podId:podId, date:new Date(dateKey), instructorId:instructorId||null, start:start, end:end};
+    podDayOverrides.push(ov);
+    dbWrite('adding a one-off Pod day change', function(){ return supabaseClient.from('pod_day_overrides').insert({
+      id:ov.id, pod_id:podId, the_date:dateKey, instructor_id:ov.instructorId, start_min:start, end_min:end
+    }); });
+  }
+}
+// Who's on a Pod on a date, and the span they cover there (first to last of their shifts).
+function podDayMinder(podId, dateKey){
+  const shifts=podShiftsOn(podId, new Date(dateKey)).filter(function(s){ return s.instructorId; });
+  if(!shifts.length) return null;
+  const id=shifts[0].instructorId, mine=shifts.filter(function(s){ return s.instructorId===id; });
+  return {instructorId:id, start:Math.min.apply(null, mine.map(function(s){ return s.start; })), end:Math.max.apply(null, mine.map(function(s){ return s.end; }))};
+}
+function moveDayOverrideInstructor(){
+  const f=state.dayOverrideForm;
+  if(!f) return;
+  if(!f.instructorId){ f.error='Choose the instructor to move first.'; render(); return; }
+  if(!f.moveToPodId){ f.error='Choose the Pod to move them to.'; render(); return; }
+  if(f.end<=f.start){ f.error='End time must be after the start time.'; render(); return; }
+  const other=podDayMinder(f.moveToPodId, f.dateKey);
+  const swapWith=(other && other.instructorId!==f.instructorId && f.moveSwap!==false)? other : null;
+  putDayOverride(f.moveToPodId, f.dateKey, f.instructorId, f.start, f.end);
+  if(swapWith) putDayOverride(f.podId, f.dateKey, swapWith.instructorId, swapWith.start, swapWith.end);
+  else putDayOverride(f.podId, f.dateKey, null, f.start, f.end);
+  reassignSessionsForCoverageChange(f.moveToPodId, f.weekday, f.dateKey);
+  reassignSessionsForCoverageChange(f.podId, f.weekday, f.dateKey);
+  const name=findInstructor(f.instructorId).name, fromName=findPod(f.podId).name, toName=findPod(f.moveToPodId).name;
+  toast(name+' moved to '+toName+' on '+fmtShort(new Date(f.dateKey))+'.'+(swapWith? ' '+findInstructor(swapWith.instructorId).name+' swapped to '+fromName+'.' : ' '+fromName+' is Unassigned that day.')+' The regular schedule hasn\'t changed.', 7000);
+  state.dayOverrideForm=null;
+  render();
+}
 function clearDayOverride(podId, dateKey){
   const ov=dayOverrideFor(podId, dateKey);
   if(!ov) return;
@@ -9878,6 +9924,27 @@ function renderDayOverrideModal(){
       +TIME_OPTIONS.map(function(t){ return '<option value="'+t+'"'+(t===f.end?' selected':'')+'>'+minToLabel(t)+'</option>'; }).join('')
     +'</select></div>'
   +'</div>';
+  // Move to another Pod, this date only (Dec 2026 — see moveDayOverrideInstructor).
+  if(f.instructorId){
+    const who=findInstructor(f.instructorId);
+    const target=f.moveToPodId? podDayMinder(f.moveToPodId, f.dateKey) : null;
+    const otherI=(target && target.instructorId!==f.instructorId)? findInstructor(target.instructorId) : null;
+    html+='<div style="margin-top:14px;padding-top:10px;border-top:1px solid var(--border)"><label>Or move '+escapeHtml(who? who.name : 'them')+' to another Pod on '+fmtShort(date)+'</label>'
+      +'<div style="display:flex;gap:8px;align-items:center"><select style="flex:1" onchange="setDayOverrideField(\'moveToPodId\',this.value)"><option value="">Choose a Pod…</option>'
+      +pods.filter(function(p){ return p.id!==f.podId && p.active!==false; }).map(function(p){
+        const m=podDayMinder(p.id, f.dateKey);
+        return '<option value="'+p.id+'"'+(p.id===f.moveToPodId?' selected':'')+'>'+escapeHtml(p.name)+(m? ' (now: '+escapeHtml(findInstructor(m.instructorId).name)+')' : ' (Unassigned)')+'</option>';
+      }).join('')+'</select>'
+      +'<button class="btn" onclick="moveDayOverrideInstructor()">Move</button></div>';
+    if(otherI){
+      html+='<div class="small" style="margin-top:6px"><b>'+escapeHtml(otherI.name)+'</b> is on '+escapeHtml(findPod(f.moveToPodId).name)+' that day. What should happen to them?</div>'
+        +'<label style="font-weight:400;display:block"><input type="radio" name="dovSwap" '+(f.moveSwap!==false?'checked':'')+' onchange="setDayOverrideField(\'moveSwap\',true)"/> Swap: '+escapeHtml(otherI.name)+' moves to '+escapeHtml(pod.name)+' ('+minToLabel(target.start)+'–'+minToLabel(target.end)+')</label>'
+        +'<label style="font-weight:400;display:block"><input type="radio" name="dovSwap" '+(f.moveSwap===false?'checked':'')+' onchange="setDayOverrideField(\'moveSwap\',false)"/> No swap: '+escapeHtml(otherI.name)+' comes off it, '+escapeHtml(pod.name)+' is Unassigned</label>';
+    } else if(f.moveToPodId){
+      html+='<div class="small muted" style="margin-top:6px">'+escapeHtml(pod.name)+' will be Unassigned that day.</div>';
+    }
+    html+='<div class="small muted" style="margin-top:4px">For '+fmtShort(date)+' only, using the times above. The regular schedule doesn\'t change.</div></div>';
+  }
   if(dayOverrideFor(f.podId, f.dateKey)){
     html+='<button class="btn sm ghost" style="margin-top:10px" onclick="clearDayOverride(\''+f.podId+'\',\''+f.dateKey+'\')">Remove this one-off change — go back to the normal schedule</button>';
   }
