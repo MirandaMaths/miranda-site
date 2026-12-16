@@ -1660,10 +1660,40 @@ function termBreakWeekCount(tb){
   while(toKey(mon)<=toKey(lastMon)){ count++; mon=addDays(mon,7); }
   return count;
 }
+// Summer allowance (Dec 2026, per Allie: "award them based off when the kids would have attended, had
+// they kept their old scheduled days"): one session for every weekday in the summer period that falls
+// on one of their usual days (two slots on the same weekday count twice). A usual day the centre is closed
+// still counts, same as term: if their summer time lands on it they get a public-holiday make-up credit
+// instead (see summerHolidayCredits, counted as used). Days in a whole week they're on hold, before they start
+// or after they stop don't count. A child with
+// no usual days set gets sessions-per-week for each full Mon–Fri week inside the period.
 function studentTermBreakCredits(tb, studentId){
   const student=findStudent(studentId);
   if(!student || !tb) return 0;
-  return (student.sessionsPerWeek||0) * Math.max(0, termBreakWeekCount(tb) - termBreakHeldWeeks(tb, student));
+  const startKey=toKey(tb.startDate), endKey=toKey(tb.endDate);
+  if(!(student.recurring||[]).length && !(student.planChanges||[]).length){
+    let weeks=0;
+    for(let m=getMonday(new Date(startKey)); toKey(m)<=endKey; m=addDays(m,7)){
+      if(toKey(m)>=startKey && toKey(addDays(m,4))<=endKey && !summerWeekFullyHeld(tb, student, m)) weeks++;
+    }
+    return (student.sessionsPerWeek||0)*weeks;
+  }
+  let n=0;
+  for(let d=new Date(startKey); toKey(d)<=endKey; d=addDays(d,1)){
+    const dow=d.getDay(); if(dow===0 || dow===6) continue;
+    if(student.startDate && toKey(d)<toKey(student.startDate)) continue;
+    if(summerWeekFullyHeld(tb, student, getMonday(d))) continue;
+    const plan=studentPlanOn(student.id, d); if(plan.stopped) continue;
+    const wd=WEEKDAY_KEYS[(dow+6)%7];
+    n+=(plan.recurring||[]).filter(function(r){ return r.weekday===wd; }).length;
+  }
+  return n;
+}
+// The usual days the summer allowance is counted from, e.g. "Mon & Wed".
+function studentUsualDaysLabel(student){
+  const days=[]; (student.recurring||[]).forEach(function(r){ if(days.indexOf(r.weekday)<0) days.push(r.weekday); });
+  days.sort(function(a,b){ return WEEKDAY_KEYS.indexOf(a)-WEEKDAY_KEYS.indexOf(b); });
+  return days.join(' & ');
 }
 // Whole summer weeks a child is on an approved hold (Nov 2026, per Allie — found with Keira Peng's
 // 21 Dec–3 Jan hold): a week where every Mon–Fri day inside the summer period is held doesn't add to
@@ -13411,7 +13441,7 @@ function renderParentSummerTab(parent){
       .sort(function(a,b){ return toKey(a.date).localeCompare(toKey(b.date)) || a.start-b.start; });
 
     html+='<div class="card parent-card"><div class="parent-header"><div><h2>'+student.name+'</h2>'
-      +'<div class="small muted">'+student.sessionsPerWeek+'x/week normally · '+termBreakWeekCount(tb)+' week'+(termBreakWeekCount(tb)===1?'':'s')+' of summer hours</div></div></div>';
+      +'<div class="small muted">'+(studentUsualDaysLabel(student)? 'Counted from their usual '+studentUsualDaysLabel(student)+' during summer hours' : student.sessionsPerWeek+'x/week normally')+'</div></div></div>';
     html+='<div class="makeup-summary"><div><div class="makeup-count">'+remaining+'</div><div class="makeup-count-label">available</div></div>'
       +'<div><div class="small muted">Used so far</div><b>'+used+' of '+total+'</b></div>'
       +'<div style="margin-left:auto;display:flex;gap:8px">'
