@@ -3714,7 +3714,7 @@ function renderNewYearDaysPanel(){
   const rows=students.map(function(s){ return {s:s, st:newYearDaysStatus(s)}; }).filter(function(r){ return r.st!=='none'; });
   const needs=rows.filter(function(r){ return r.st==='needs'; }).length, set=rows.length-needs;
   const notCleared=rows.filter(function(r){ return r.st==='set' && !(r.s.planChanges||[]).some(function(pc){ return toKey(pc.effectiveFrom)>=k; }); }).length;
-  html+='<p class="small muted">Regular sessions start again '+fmtLong(new Date(k))+'. Parents choose their days from the Change regular day/time area of their app; picks go straight in. '
+  html+='<p class="small muted">Regular sessions start again '+fmtLong(new Date(k))+'. Parents choose with the "Choose '+newYearLabel()+' days" button on their child\'s card; picks go straight in. '
     +'<b>'+needs+'</b> still to choose · <b>'+set+'</b> set.</p>';
   if(notCleared) html+='<div class="banner info" style="display:flex;align-items:center;gap:10px">'+notCleared+' student'+(notCleared===1?' still has':'s still have')+' this year\'s days carrying over into '+newYearLabel()+'. <button class="btn sm" style="margin-left:auto" onclick="resetRegularDaysForNewYear()">Clear them from '+fmtShort(new Date(k))+'…</button></div>';
   html+='<div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center;margin-bottom:10px">'
@@ -10226,6 +10226,7 @@ function renderStaff(){
       +roomBlocks(renderExpectedHeadcountGrid)
       +'</div>';
 
+    html+=renderNewYearDaysPanel(); // Dec 2026 — next year's regular days, with the other regular-schedule tools
     html+=renderWaitlistPanel();
 
     // Pod seating now picks its own weekday (Sept 2026, per Allie: "I need the option to select
@@ -10275,7 +10276,6 @@ function renderStaff(){
   } else if(tab==='summer'){
     html+=renderTermBreaksPanel();
     html+=renderSummerAttendancePanel(); // Nov 2026
-    html+=renderNewYearDaysPanel(); // Dec 2026
     html+=renderSummerShiftTimesPanel(); // Nov 2026
     // One child's summer days, and the booking screens it opens on top.
     html+=renderSummerAttendModal();
