@@ -1930,10 +1930,12 @@ function staffCancelTermBreakSession(sessionId){
   const sess=findSession(sessionId);
   if(!sess || sess.status!=='scheduled' || !sess.termBreak) return;
   const student=findStudent(sess.studentId);
-  const expiry=addMonths(sess.date,3);
-  if(!confirm('Cancel '+student.name+'\'s summer session on '+fmtLong(sess.date)+' at '+minToLabel(sess.start)+'?\n\nA make-up credit is issued, valid until '+fmtShort(expiry)+' — same as cancelling a regular session. It still counts as one of their summer sessions.')) return;
-  cancelSummerSessionWithCredit(sess, 'excused-absence', 'front desk');
-  toast('Summer session on '+fmtShort(sess.date)+' cancelled — a make-up credit was added, valid until '+fmtShort(expiry)+'.', 6000);
+  // Front desk cancelling: no credit, and it goes back into their allowance (Dec 2026, per Allie:
+  // credits "only when cancelled by a parent, not by front desk").
+  if(!confirm('Cancel '+student.name+'\'s summer session on '+fmtLong(sess.date)+' at '+minToLabel(sess.start)+'?\n\nNo make-up credit is issued, and it goes back into their summer allowance.')) return;
+  sess.status='cancelled';
+  dbWrite('cancelling a summer-hours session (front desk)', function(){ return supabaseClient.from('sessions').update({status:'cancelled'}).eq('id', sess.id); });
+  toast('Summer session on '+fmtShort(sess.date)+' cancelled.');
   render();
 }
 // A parent picking ONE recurring weekday/time for the break (Sept 2026, per Allie: "the option to
@@ -2026,14 +2028,18 @@ function confirmTermBreakRecurringBooking(){
 // No make-up credit, same reasoning as any other summer-hours cancellation.
 function removeTermBreakRecurringPick(studentId, weekday, start){
   const student=findStudent(studentId);
-  if(!confirm('Remove '+student.name+'\'s recurring '+weekday+' '+minToLabel(start)+' summer sessions? Any already booked for future weeks will be cancelled, and each one becomes a make-up credit valid for 3 months.')) return;
+  const byStaff=actingAsFrontDesk(); // front desk: no credits, back into the allowance (Dec 2026)
+  if(!confirm('Remove '+student.name+'\'s recurring '+weekday+' '+minToLabel(start)+' summer sessions? Any already booked for future weeks will be cancelled'+(byStaff? ' (no make-up credit — they go back into the summer allowance to rebook).' : ', and each one becomes a make-up credit valid for 3 months.'))) return;
   let cancelled=0, kept=0;
   sessions.forEach(function(s){
     if(s.studentId!==studentId || !s.termBreak || !s.recurring || s.status!=='scheduled') return;
     const wd=WEEKDAY_KEYS[(s.date.getDay()+6)%7];
     if(wd!==weekday || s.start!==start) return;
     if(!summerChangeOpen(toKey(s.date))){ kept++; return; } // past the 4pm-day-before cutoff (Nov 2026): stays booked
-    cancelSummerSessionWithCredit(s, actingAsFrontDesk()? 'excused-absence' : 'parent-cancel', 'weekly time removed'); // Dec 2026: a credit each, like a regular cancellation
+    if(byStaff){
+      s.status='cancelled';
+      dbWrite('removing a recurring summer-hours session', function(){ return supabaseClient.from('sessions').update({status:'cancelled'}).eq('id', s.id); });
+    } else cancelSummerSessionWithCredit(s, 'parent-cancel', 'weekly time removed by parent'); // Dec 2026: a credit each, like a regular cancellation
     cancelled++;
   });
   // The public-holiday make-up credits that weekly time gave (Nov 2026) go too, while still unused
@@ -2045,7 +2051,7 @@ function removeTermBreakRecurringPick(studentId, weekday, start){
     credits=credits.filter(function(x){ return x.id!==c.id; });
     dbWrite('removing a public-holiday make-up credit', function(){ return supabaseClient.from('credits').delete().eq('id', c.id); });
   });
-  toast((cancelled>0? 'Removed — '+cancelled+' upcoming session'+(cancelled===1?'':'s')+' cancelled, and '+(cancelled===1?'a make-up credit was':cancelled+' make-up credits were')+' added (valid 3 months).' : 'Nothing upcoming to remove for that day/time.')
+  toast((cancelled>0? 'Removed — '+cancelled+' upcoming session'+(cancelled===1?'':'s')+(byStaff? ' freed back up.' : ' cancelled, and '+(cancelled===1?'a make-up credit was':cancelled+' make-up credits were')+' added (valid 3 months).') : 'Nothing upcoming to remove for that day/time.')
     +(kept? ' '+kept+' session'+(kept===1?' is':'s are')+' too close to change (after 4pm the day before) and stay'+(kept===1?'s':'')+' booked.' : ''), kept? 7000 : undefined);
   render();
 }
