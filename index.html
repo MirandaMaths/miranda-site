@@ -1668,6 +1668,11 @@ function termBreakWeekCount(tb){
 // or after they stop don't count. A child with
 // no usual days set gets sessions-per-week for each full Mon–Fri week inside the period.
 function studentTermBreakCredits(tb, studentId){
+  // Set by hand from Summer > Manage (Dec 2026, per Allie) - wins over the usual count below.
+  if(tb && tb.allowances && tb.allowances[studentId]!=null) return tb.allowances[studentId];
+  return studentTermBreakUsualCredits(tb, studentId);
+}
+function studentTermBreakUsualCredits(tb, studentId){
   const student=findStudent(studentId);
   if(!student || !tb) return 0;
   const startKey=toKey(tb.startDate), endKey=toKey(tb.endDate);
@@ -9742,6 +9747,36 @@ function renderSummerShiftModal(){
 }
 function openSummerAttendForm(studentId){ state.summerAttendForm={studentId:studentId}; render(); }
 function closeSummerAttendForm(){ state.summerAttendForm=null; render(); }
+function setSummerAllowance(tb, studentId, sessionsOrNull){
+  tb.allowances=tb.allowances||{};
+  if(sessionsOrNull==null){
+    delete tb.allowances[studentId];
+    dbWrite('putting a summer allowance back to usual', function(){ return supabaseClient.from('term_break_allowances').delete().eq('term_break_id', tb.id).eq('student_id', studentId); });
+  } else {
+    tb.allowances[studentId]=sessionsOrNull;
+    dbWrite('setting a summer allowance', function(){ return supabaseClient.from('term_break_allowances').upsert({term_break_id:tb.id, student_id:studentId, sessions:sessionsOrNull, updated_at:new Date().toISOString()}, {onConflict:'term_break_id,student_id'}); });
+  }
+}
+function saveSummerAllowance(){
+  const f=state.summerAttendForm; const tb=summerBreakForBooking(true); if(!f || !tb) return;
+  const student=findStudent(f.studentId);
+  const raw=String(f.allowanceDraft==null? studentTermBreakCredits(tb, student.id) : f.allowanceDraft).trim();
+  const n=Number(raw);
+  if(!/^\d+$/.test(raw) || n>99){ toast('Enter a whole number of summer sessions (0 or more).'); return; }
+  const usual=studentTermBreakUsualCredits(tb, student.id);
+  setSummerAllowance(tb, student.id, n===usual? null : n);
+  f.allowanceDraft=null;
+  const used=studentTermBreakUsed(tb, student.id);
+  toast(student.name+' can now have '+n+' summer session'+(n===1?'':'s')+(n===usual? ' (their usual amount)' : '')+' — '+used+' booked so far'+(used>n? ', which is '+(used-n)+' over' : '')+'.', 6000);
+  render();
+}
+function resetSummerAllowance(){
+  const f=state.summerAttendForm; const tb=summerBreakForBooking(true); if(!f || !tb) return;
+  setSummerAllowance(tb, f.studentId, null);
+  f.allowanceDraft=null;
+  toast(findStudent(f.studentId).name+'\'s summer sessions are back to the usual '+studentTermBreakUsualCredits(tb, f.studentId)+'.');
+  render();
+}
 function renderSummerAttendModal(){
   const f=state.summerAttendForm;
   if(!f) return '';
@@ -9757,6 +9792,18 @@ function renderSummerAttendModal(){
   html+='<h3>'+student.name+' — summer days</h3>';
   html+='<p class="small muted">'+tb.label+', '+fmtShort(tb.startDate)+'–'+fmtShort(tb.endDate)+' · normally '+(student.sessionsPerWeek||0)+'x/week · '+studentTermBreakUsed(tb, student.id)+' of '+studentTermBreakCredits(tb, student.id)+' summer sessions booked</p>';
   if(skip) html+='<div class="banner warn">'+skip+' — they don\'t need summer days, but you can still book them.</div>';
+  // Summer allowance set by hand (Dec 2026, per Allie: "make it so we can adjust the number of summer
+  // credits they get").
+  const usualAllow=studentTermBreakUsualCredits(tb, student.id);
+  const setAllow=(tb.allowances||{})[student.id];
+  const draft=(f.allowanceDraft!=null)? f.allowanceDraft : studentTermBreakCredits(tb, student.id);
+  html+='<div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center;margin:8px 0;padding:8px 10px;border:1px solid var(--line,#ddd);border-radius:8px">'
+    +'<b>Summer sessions allowed</b>'
+    +'<input type="number" min="0" max="99" step="1" value="'+draft+'" style="width:70px;margin:0" oninput="state.summerAttendForm.allowanceDraft=this.value"/>'
+    +'<button class="btn sm primary" onclick="saveSummerAllowance()">Save</button>'
+    +(setAllow!=null? '<button class="btn sm ghost" onclick="resetSummerAllowance()">Back to usual ('+usualAllow+')</button>' : '')
+    +'<span class="small muted" style="flex-basis:100%">'+(setAllow!=null? 'Set by hand — usually '+usualAllow+(studentUsualDaysLabel(student)? ', from their usual '+studentUsualDaysLabel(student) : '')+'.' : 'Usual amount'+(studentUsualDaysLabel(student)? ', from their usual '+studentUsualDaysLabel(student) : '')+'. Change it to give them more or fewer.')+'</span>'
+  +'</div>';
   html+='<div style="display:flex;gap:8px;flex-wrap:wrap;margin:8px 0">'
     +'<button class="btn sm primary" onclick="openTermBreakRecurringForm(\''+student.id+'\')">+ Add a weekly time</button>'
     +'<button class="btn sm" onclick="openTermBreakPlanForm(\''+student.id+'\')">+ Book several days</button>'
@@ -14437,7 +14484,7 @@ var DATA_GROUP_TABLES={
   staffMembers:['staff_members','staff_one_offs'],
   staffRosteredShifts:['staff_rostered_shifts'],
   staffAttendance:['staff_attendance'],
-  termBreaks:['term_breaks','term_break_coverage','instructor_summer_availability','term_break_shift_days'],
+  termBreaks:['term_breaks','term_break_coverage','instructor_summer_availability','term_break_shift_days','term_break_allowances'],
 };
 var TABLE_TO_GROUP={};
 Object.keys(DATA_GROUP_TABLES).forEach(function(g){ DATA_GROUP_TABLES[g].forEach(function(t){ TABLE_TO_GROUP[t]=g; }); });
@@ -14945,8 +14992,9 @@ function fetchTermBreaksGroup(){
       .catch(function(){ return fetchTablePaginated('term_break_coverage','term_break_id,pod_id,weekday,instructor_id'); }),
     fetchTablePaginated('instructor_summer_availability','instructor_id,term_break_id,weekdays,away_dates,note,updated_at'), // Nov 2026
     fetchTablePaginated('term_break_shift_days','term_break_id,pod_id,the_date,start_min,end_min,unassigned,instructor_id').catch(function(){ return []; }),
+    fetchTablePaginated('term_break_allowances','term_break_id,student_id,sessions').catch(function(){ return []; }), // Dec 2026, add_summer_allowance_overrides.sql
   ]).then(function(t){
-    const [termBreakRows,termBreakCoverRows,summerRows,shiftDayRows]=t;
+    const [termBreakRows,termBreakCoverRows,summerRows,shiftDayRows,allowanceRows]=t;
     summerAvail=summerRows.map(function(r){ return {instructorId:r.instructor_id, termBreakId:r.term_break_id, weekdays:r.weekdays||[], awayDates:r.away_dates||[], note:r.note||'', updatedAt:r.updated_at? new Date(r.updated_at) : null}; });
     termBreaks=termBreakRows.map(function(r){
       const coverage={}, coverageTimes={};
@@ -14958,9 +15006,10 @@ function fetchTermBreaksGroup(){
           coverageTimes[c.pod_id][c.weekday]={start:c.start_min, end:c.end_min};
         }
       });
+      const allowances={}; (allowanceRows||[]).forEach(function(a){ if(a.term_break_id===r.id) allowances[a.student_id]=a.sessions; });
       const shiftDays=(shiftDayRows||[]).filter(function(d){ return d.term_break_id===r.id; })
         .map(function(d){ return {podId:d.pod_id, dateKey:d.the_date, start:d.start_min, end:d.end_min, unassigned:!!d.unassigned, instructorId:d.instructor_id||null}; });
-      return {id:r.id, label:r.label, startDate:new Date(r.start_date), endDate:new Date(r.end_date), morningStart:r.morning_start, morningEnd:r.morning_end, visibleToParents:!!r.visible_to_parents, coverage:coverage, coverageTimes:coverageTimes, shiftDays:shiftDays};
+      return {id:r.id, label:r.label, startDate:new Date(r.start_date), endDate:new Date(r.end_date), allowances:allowances, morningStart:r.morning_start, morningEnd:r.morning_end, visibleToParents:!!r.visible_to_parents, coverage:coverage, coverageTimes:coverageTimes, shiftDays:shiftDays};
     });
   });
 }
