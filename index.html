@@ -9555,6 +9555,7 @@ function renderSummerShiftTimesPanel(){
   html+='<p class="small muted">Each shift starts as the full opening hours ('+minToLabel(tb.morningStart)+'–'+minToLabel(tb.morningEnd)+'). Once students are placed, click a shift to set its start and end time for that day or for every week. Booking times for families aren\'t affected.</p>';
   html+='<div style="display:flex;gap:6px;flex-wrap:wrap;align-items:center;margin-bottom:10px">'
     +weeks.map(function(m,i){ return '<button class="btn sm'+(i===wi?' primary':' ghost')+'" onclick="setSummerShiftWeek('+i+')">Week of '+fmtShort(m)+'</button>'; }).join('')
+    +'<button class="btn sm" style="margin-left:auto" onclick="fitSummerWeekToBookings('+wi+')" title="Set every shift this week to start when its first student arrives and finish when its last one leaves">Fit this week to placed students</button>'
   +'</div>';
   const podsOn=pods.filter(function(p){ return p.active!==false; }); // every Pod, so anyone can be put on any of them (Dec 2026)
   if(!podsOn.length){ return html+'<div class="empty-note">No Pods have an instructor this week yet — assign them in the grid above.</div></div>'; }
