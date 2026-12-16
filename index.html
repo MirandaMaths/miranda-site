@@ -3169,6 +3169,9 @@ function standingSlotHasAvailability(weekday, start, duration, year){
   // effectively always came back "available" regardless of how full it actually was. Instructor
   // coverage itself is a pure weekday+time pattern and never depended on the specific date, so this
   // only ever affected the capacity half of the check.
+  // Choosing new-year days (Dec 2026): count seats from everyone's plan for the new year instead.
+  const nyf=state.timeChangeRequestForm;
+  if(nyf && nyf.newYear){ const nys=findStudent(nyf.studentId); return newYearSlotOpen(weekday, start, duration, nyf.studentId); }
   const occurrence=nextRegularOccurrence(weekday, simNow());
   // Was: !!pickBestPod(...) — the same per-Pod check the real booking commit uses to choose ONE
   // Pod, including its deliberate 1-seat/15-min overflow grace (task #68, for a real booking's tail
@@ -3612,6 +3615,127 @@ function applyTimeChange(student, effectiveFrom, recurring, note, selfService){
   return change;
 }
 
+/* ---------- New year regular days (Dec 2026) ----------
+   Per Allie: "wipe everybody's attendance and then midsummer we send out another set of
+   correspondence to say, hey, you need to book your upcoming sessions, like your regular scheduled
+   days and times ... I have some parents that already know when they want to book their children in
+   for next year." The new year starts the day after summer ends. "Clearing" a child adds a plan change
+   on that date keeping their sessions per week but with no days/times, so nothing is booked for them
+   until they (or front desk) pick. Picking saves a plan change on the same date, which replaces the
+   cleared one. Parent picks go straight in (no approval). Seats for the new year are counted from
+   everyone's plan for that date, not from this year's bookings. */
+function newYearStartKey(){
+  const now=toKey(simNow());
+  const tb=termBreaks.filter(function(t){ return toKey(t.endDate)>=now; }).sort(function(a,b){ return toKey(a.startDate).localeCompare(toKey(b.startDate)); })[0];
+  return tb? toKey(addDays(new Date(toKey(tb.endDate)),1)) : null;
+}
+function newYearLabel(){ const k=newYearStartKey(); return k? String(new Date(k).getFullYear()) : ''; }
+function newYearPlan(student){ const k=newYearStartKey(); return k? studentPlanOn(student.id, new Date(k)) : null; }
+// 'none' — no new-year period / not coming; 'needs' — cleared, still to pick; 'set' — has days.
+function newYearDaysStatus(student){
+  const k=newYearStartKey(); if(!k || !student) return 'none';
+  if(isStudentInactive(student) || student.heldUntil) return 'none';
+  const p=newYearPlan(student);
+  if(!p || p.stopped || !(p.sessionsPerWeek>0)) return 'none';
+  return (p.recurring||[]).length? 'set' : 'needs';
+}
+function newYearSlotOpen(weekday, start, duration, excludeStudentId){
+  const k=newYearStartKey(); if(!k) return false;
+  const date=nextRegularOccurrence(weekday, new Date(k)), dk=toKey(date);
+  const day=ratioDay(dk, true);
+  const n=day.capIn.length, kids=new Array(n).fill(0);
+  students.forEach(function(s){
+    if(s.id===excludeStudentId || isStudentInactive(s)) return;
+    if(s.startDate && toKey(s.startDate)>dk) return;
+    const p=studentPlanOn(s.id, date); if(!p || p.stopped) return;
+    const len=p.duration||s.duration;
+    (p.recurring||[]).forEach(function(r){
+      if(r.weekday!==weekday) return;
+      if(LOCATIONS && currentLocation!=='all' && slotLocation(s, r)!==currentLocation) return;
+      for(let i=ratioIdx(r.start); i<ratioIdx(r.start+len) && i<n; i++) kids[i]++;
+    });
+  });
+  let min=Infinity;
+  for(let i=ratioIdx(start); i<ratioIdx(start+duration); i++) min=Math.min(min, day.capIn[i]-kids[i]);
+  return min!==Infinity && min>0;
+}
+function openNewYearDaysForm(studentId){
+  const student=findStudent(studentId), k=newYearStartKey();
+  if(!student || !k) return;
+  const p=newYearPlan(student);
+  const n=Math.max(1, (p && p.sessionsPerWeek) || student.sessionsPerWeek || 1);
+  // Start from what they already picked for the new year, else this year's days, so families keeping
+  // the same times just confirm.
+  let seed=((p && p.recurring && p.recurring.length)? p.recurring : (student.recurring||[])).map(function(r){ return {weekday:r.weekday, start:r.start}; });
+  const starts=possibleStarts(student.duration);
+  while(seed.length<n){
+    const used=seed.map(function(r){ return r.weekday; });
+    const wd=WEEKDAY_KEYS.find(function(d){ return used.indexOf(d)<0; }) || WEEKDAY_KEYS[0];
+    seed.push({weekday:wd, start:starts[0]});
+  }
+  seed=seed.slice(0, n);
+  state.timeChangeRequestForm={studentId:studentId, newYear:true, effectiveFrom:k, currentRecurring:[], recurring:seed, note:'', error:''};
+  render();
+}
+function resetRegularDaysForNewYear(){
+  const k=newYearStartKey(); if(!k) return;
+  const kDate=new Date(k);
+  const todo=students.filter(function(s){
+    if(isStudentInactive(s) || s.heldUntil) return false;
+    if((s.planChanges||[]).some(function(pc){ return toKey(pc.effectiveFrom)>=k; })) return false; // already set for the new year
+    const p=studentPlanOn(s.id, kDate);
+    return p && !p.stopped && p.sessionsPerWeek>0 && (p.recurring||[]).length>0;
+  });
+  if(!todo.length){ toast('Everyone is already cleared or set for '+fmtShort(kDate)+'.'); return; }
+  if(!confirm('Clear the regular days and times of '+todo.length+' student'+(todo.length===1?'':'s')+' from '+fmtLong(kDate)+'?\n\nSummer and everything before '+fmtShort(kDate)+' stays as it is. From then on they have no regular sessions until a parent (or you) picks their '+newYearLabel()+' days. Anyone who already has days set from '+fmtShort(kDate)+' is left alone.')) return;
+  todo.forEach(function(s){
+    const p=studentPlanOn(s.id, kDate);
+    const change={id:newId()||('pc'+(nextPlanChangeId++)), effectiveFrom:kDate, stopped:false, sessionsPerWeek:p.sessionsPerWeek, recurring:[]};
+    s.planChanges=(s.planChanges||[]).concat([change]);
+    sessions.forEach(function(x){
+      if(x.studentId===s.id && x.recurring && x.status==='scheduled' && toKey(x.date)>=k){
+        x.status='cancelled';
+        dbWrite('clearing a regular session for the new year', function(){ return supabaseClient.from('sessions').update({status:'cancelled'}).eq('id', x.id); });
+      }
+    });
+    dbWrite('clearing regular days for the new year', function(){
+      return supabaseClient.from('student_plan_changes').insert({id:change.id, student_id:s.id, effective_from:k, stopped:false, sessions_per_week:change.sessionsPerWeek});
+    });
+  });
+  regenerateAllRecurring();
+  toast(todo.length+' student'+(todo.length===1?'':'s')+' cleared from '+fmtShort(kDate)+' — they\'ll show as "To choose" until their '+newYearLabel()+' days are picked.', 7000);
+  render();
+}
+function renderNewYearDaysPanel(){
+  const k=newYearStartKey();
+  let html=sectionOpen('newYearDays', (newYearLabel()||'New year')+' regular days');
+  if(!k) return html+'<div class="empty-note">No summer period set, so there\'s no new-year start date yet.</div></div>';
+  const flt=state.newYearFilter||{q:'', show:'needs'};
+  const rows=students.map(function(s){ return {s:s, st:newYearDaysStatus(s)}; }).filter(function(r){ return r.st!=='none'; });
+  const needs=rows.filter(function(r){ return r.st==='needs'; }).length, set=rows.length-needs;
+  const notCleared=rows.filter(function(r){ return r.st==='set' && !(r.s.planChanges||[]).some(function(pc){ return toKey(pc.effectiveFrom)>=k; }); }).length;
+  html+='<p class="small muted">Regular sessions start again '+fmtLong(new Date(k))+'. Parents choose their days from the Change regular day/time area of their app; picks go straight in. '
+    +'<b>'+needs+'</b> still to choose · <b>'+set+'</b> set.</p>';
+  if(notCleared) html+='<div class="banner info" style="display:flex;align-items:center;gap:10px">'+notCleared+' student'+(notCleared===1?' still has':'s still have')+' this year\'s days carrying over into '+newYearLabel()+'. <button class="btn sm" style="margin-left:auto" onclick="resetRegularDaysForNewYear()">Clear them from '+fmtShort(new Date(k))+'…</button></div>';
+  html+='<div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center;margin-bottom:10px">'
+    +'<input type="search" placeholder="Search student…" value="'+escapeHtml(flt.q)+'" oninput="state.newYearFilter=Object.assign({}, state.newYearFilter||{show:\'needs\'}, {q:this.value});render()" style="max-width:220px"/>'
+    +[['needs','To choose ('+needs+')'],['set','Set ('+set+')'],['all','All']].map(function(o){
+      return '<button class="btn sm'+(flt.show===o[0]?' primary':' ghost')+'" onclick="state.newYearFilter=Object.assign({q:\'\'}, state.newYearFilter||{}, {show:\''+o[0]+'\'});render()">'+o[1]+'</button>';
+    }).join('')+'</div>';
+  const q=(flt.q||'').trim().toLowerCase();
+  const shown=rows.filter(function(r){ return (flt.show==='all' || r.st===flt.show) && (!q || r.s.name.toLowerCase().indexOf(q)>=0); })
+    .sort(function(a,b){ return a.s.name.localeCompare(b.s.name); });
+  if(!shown.length) return html+'<div class="empty-note">No students match.</div></div>';
+  html+='<div style="overflow-x:auto"><table><tr><th>Student</th><th>This year</th><th>'+newYearLabel()+'</th><th></th></tr>'
+    +shown.map(function(r){
+      const p=newYearPlan(r.s);
+      return '<tr><td><b>'+r.s.name+'</b></td><td class="small">'+recurringSummary(r.s)+'</td>'
+        +'<td class="small">'+(r.st==='needs'? '<span class="badge soon">To choose</span> <span class="muted">'+p.sessionsPerWeek+'x/week</span>' : recurringSummary(p))+'</td>'
+        +'<td><button class="btn sm" onclick="openNewYearDaysForm(\''+r.s.id+'\')">'+(r.st==='needs'?'Set days':'Change')+'</button></td></tr>';
+    }).join('')+'</table></div>';
+  return html+'</div>';
+}
+
 function approveEnrollmentRequest(id){
   const req=enrollmentRequests.find(function(r){ return r.id===id; });
   if(!req) return;
@@ -3876,6 +4000,7 @@ function submitTimeChangeRequest(){
   }
   state.timeChangeRequestForm=null;
   applyTimeChange(student, effectiveFrom, recurring, f.note.trim(), true);
+  if(f.newYear) toast(student.name+'\'s '+newYearLabel()+' days are set: '+recurringSummary({recurring:recurring})+', from '+fmtShort(effectiveFrom)+'.', 6000);
 }
 
 // Everything a parent should be told is changing about a child's schedule (5.20) — any front-desk-
@@ -10150,6 +10275,7 @@ function renderStaff(){
   } else if(tab==='summer'){
     html+=renderTermBreaksPanel();
     html+=renderSummerAttendancePanel(); // Nov 2026
+    html+=renderNewYearDaysPanel(); // Dec 2026
     html+=renderSummerShiftTimesPanel(); // Nov 2026
     // One child's summer days, and the booking screens it opens on top.
     html+=renderSummerAttendModal();
@@ -13489,6 +13615,10 @@ function renderParent(){
         : '<a href="#" class="small" onclick="openHoldRequestForm(\''+sid+'\');return false;">Request a hold</a>'
         +(openHoldCount>0? '<span class="small muted">'+openHoldCount+' hold request'+(openHoldCount===1?'':'s')+' pending</span>' : '')
         +(pendingTimeChange? '<span class="small muted">Schedule change request pending</span>' : '<a href="#" class="small" onclick="openTimeChangeRequestForm(\''+sid+'\');return false;">Change regular day/time</a>')
+        // New year days (Dec 2026)
+        +(newYearDaysStatus(student)==='needs'? '<button class="btn sm primary" onclick="openNewYearDaysForm(\''+sid+'\')">Choose '+newYearLabel()+' days</button>'
+          : newYearDaysStatus(student)==='set' && (student.planChanges||[]).some(function(pc){ return toKey(pc.effectiveFrom)===newYearStartKey(); })? '<span class="small muted">'+newYearLabel()+': '+recurringSummary(newYearPlan(student))+'</span><a href="#" class="small" onclick="openNewYearDaysForm(\''+sid+'\');return false;">Change '+newYearLabel()+' days</a>'
+          : newYearDaysStatus(student)==='set'? '<a href="#" class="small" onclick="openNewYearDaysForm(\''+sid+'\');return false;">Set '+newYearLabel()+' days</a>' : '')
         // No "Request to cancel enrolment" link (Nov 2026, per Allie) — parents contact the centre;
         // the database also refuses a parent's cancel request. One already sent still shows as pending.
         +(pendingCancel? '<span class="small muted">Cancellation request pending</span>' : ''))
@@ -13782,10 +13912,16 @@ function renderTimeChangeRequestModal(){
   const student=findStudent(f.studentId);
   const starts=possibleStarts(student.duration);
   let html='<div class="overlay" onclick="if(event.target===this) closeTimeChangeRequestForm()"><div class="modal">';
+  if(f.newYear){
+    html+='<h3>'+student.name+'\'s regular days for '+newYearLabel()+'</h3>';
+    html+='<p>Choose the day'+(f.recurring.length>1?'s':'')+' and time'+(f.recurring.length>1?'s':'')+' '+student.name+' will come each week from <b>'+fmtLong(new Date(f.effectiveFrom))+'</b>. Only times with room are shown.</p>'
+      +(student.recurring && student.recurring.length? '<p class="small muted">This year: '+recurringSummary(student)+'</p>' : '');
+  } else {
   html+='<h3>Change '+student.name+'\'s regular day/time</h3>';
   // Sept 2026, per Allie's own wording for this box.
   html+='<p>Select the new regular day(s) and time(s) you would like. Only available session times will be shown.</p>'
     +'<p>Once confirmed, your new schedule will be updated automatically.</p>';
+  }
   if(f.error) html+='<div class="banner danger">'+f.error+'</div>';
   // States the child's regular attendance directly as a from/to change, per row (Sept 2026, per
   // Allie: "i dont want a list of upcoming sessions, I want it to state the child's regular
@@ -13813,7 +13949,7 @@ function renderTimeChangeRequestModal(){
       +'<span class="badge full">Full right now</span> <button class="btn sm ghost" style="margin-left:6px" onclick="joinWaitlistFromTimeChangeRequest('+idx+')">Join waitlist for this time</button>'
     +'</div>';
   }).join('')+'</div>';
-  html+='<label>Effective from</label><input type="date" value="'+f.effectiveFrom+'" onchange="setTimeChangeRequestField(\'effectiveFrom\',this.value)"/>';
+  if(!f.newYear) html+='<label>Effective from</label><input type="date" value="'+f.effectiveFrom+'" onchange="setTimeChangeRequestField(\'effectiveFrom\',this.value)"/>';
   html+='<label>Note (optional)</label><input type="text" placeholder="e.g. school sport moved to Tuesdays" value="'+f.note+'" oninput="setTimeChangeRequestField(\'note\',this.value)"/>';
   // Folded in here rather than kept as its own separate button on the parent dashboard (Sept 2026,
   // per Allie: "also join the waitlist needs to be embedded into change regular day/time, not out
