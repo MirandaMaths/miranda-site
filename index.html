@@ -4977,14 +4977,64 @@ function saveAddCredit(){
 // manual control over the credits table, not just migration-entry mistakes on unredeemed manual
 // credits (the previous restriction) — but NOT ones already redeemed against a session ("not the
 // redeemed ones"): those stay locked, so this never has to touch a session's creditId link.
+// A booked make-up that hasn't happened yet (Dec 2026, per Allie: booked credits can be cancelled or
+// deleted too) — its session, if still upcoming; null for an available or already-used credit.
+function creditUpcomingMakeUp(c){
+  if(!c || !c.redeemedSessionId) return null;
+  const s=findSession(c.redeemedSessionId);
+  return (s && s.status==='scheduled' && toKey(s.date)>=toKey(simNow()))? s : null;
+}
+function cancelMakeUpSessionLocally(s, alsoUnlink){
+  returnTopUpLocally(s); // any +30 min on it goes back to its credit
+  s.status='cancelled'; s.oneOffCancel=true;
+  if(alsoUnlink) s.creditId=null;
+  return alsoUnlink? {status:'cancelled', one_off_cancel:true, credit_id:null} : {status:'cancelled', one_off_cancel:true}; // the database update to send
+}
 function removeCredit(id){
   const c=findCredit(id);
   if(!c) return;
-  if(c.redeemedSessionId) return;
+  const mk=creditUpcomingMakeUp(c);
+  if(c.redeemedSessionId && !mk) return; // a used (completed) make-up stays on record
   const student=findStudent(c.studentId);
-  if(!confirm('Remove this make-up credit for '+(student?student.name:'this student')+' (issued '+fmtShort(c.issuedDate)+')?')) return;
+  // Credits the app makes itself from a stable id would just be made again (Dec 2026) — cancel those instead.
+  if(c.note===SUMMER_CREDIT_NOTE || isSummerHolidayCredit(c)){ toast('This credit is made automatically and would come back if deleted — use "Cancel credit" instead.', 7000); return; }
+  if(!confirm('⚠ Delete this make-up credit permanently?\n\n'+(student?student.name:'This student')+' — issued '+fmtShort(c.issuedDate)+', expires '+fmtShort(c.expiryDate)+(c.note? ' ('+c.note+')' : '')+'.'
+    +(mk? '\n\nIt\'s booked for '+fmtLong(mk.date)+' at '+minToLabel(mk.start)+' — that make-up session will be cancelled too.' : '')
+    +'\n\nIt disappears completely, including from their history, and this can\'t be undone. To keep a record of it, use "Cancel credit" instead.')) return;
   credits=credits.filter(function(x){ return x.id!==id; });
-  dbWrite('removing a credit', function(){ return supabaseClient.from('credits').delete().eq('id', id); });
+  const mkUpd=mk? cancelMakeUpSessionLocally(mk, true) : null;
+  dbWrite(mk? 'cancelling a make-up and deleting its credit' : 'deleting a credit', function(){
+    const first = mk? supabaseClient.from('sessions').update(mkUpd).eq('id', mk.id) : Promise.resolve({});
+    return first.then(function(r){ if(r && r.error) return r; return supabaseClient.from('credits').delete().eq('id', id); });
+  });
+  toast('Credit deleted'+(mk? ' and the '+fmtShort(mk.date)+' make-up cancelled' : '')+'.');
+  render();
+}
+// Cancel a credit but keep it on record (Dec 2026, per Allie: "front desk to be able to cancel
+// credits, or delete altogether"): it can't be used any more, shows as "Cancelled" in the history,
+// and no expiry reminders go out for it. Stored as status 'expired', expiring today, with the note
+// starting "Cancelled by front desk".
+var CREDIT_CANCELLED_NOTE='Cancelled by front desk';
+function isCancelledCredit(c){ return c && c.status==='expired' && typeof c.note==='string' && c.note.indexOf(CREDIT_CANCELLED_NOTE)===0; }
+function cancelCredit(id){
+  const c=findCredit(id);
+  if(!c) return;
+  const mk=creditUpcomingMakeUp(c);
+  if(!mk && (c.redeemedSessionId || c.status!=='available')) return;
+  const student=findStudent(c.studentId);
+  if(!confirm('Cancel this make-up credit for '+(student?student.name:'this student')+' (issued '+fmtShort(c.issuedDate)+')?'
+    +(mk? '\n\nIt\'s booked for '+fmtLong(mk.date)+' at '+minToLabel(mk.start)+' — that make-up session will be cancelled too.' : '')
+    +'\n\nIt can\'t be used any more, but stays in their history marked "Cancelled".')) return;
+  const today=new Date(toKey(simNow()));
+  c.status='expired';
+  if(toKey(c.expiryDate)>toKey(today)) c.expiryDate=today;
+  c.note=CREDIT_CANCELLED_NOTE+' '+fmtShort(today)+(c.note? ' — was: '+c.note : '');
+  const mkUpd=mk? cancelMakeUpSessionLocally(mk, false) : null;
+  dbWrite(mk? 'cancelling a make-up and its credit' : 'cancelling a credit', function(){
+    const first = mk? supabaseClient.from('sessions').update(mkUpd).eq('id', mk.id) : Promise.resolve({});
+    return first.then(function(r){ if(r && r.error) return r; return supabaseClient.from('credits').update({status:'expired', expiry_date:toKey(c.expiryDate), note:c.note}).eq('id', id); });
+  });
+  toast('Credit cancelled'+(mk? ' and the '+fmtShort(mk.date)+' make-up cancelled' : '')+' — kept in '+(student?student.name+'\'s':'their')+' history.');
   render();
 }
 
@@ -11940,7 +11990,8 @@ function creditPassesFilter(c, f){
 //  - Extend: anything not completed. Remove: anything not tied to a session (booked/completed).
 function creditReportRowHtml(c){
   const st=creditDisplayStatus(c);
-  const badge={available:'<span class="badge available">Available</span>',soon:'<span class="badge soon">Expiring soon</span>',expired:'<span class="badge expired">Expired</span>',booked:'<span class="badge booked">Booked</span>',completed:'<span class="badge completed">Completed</span>'}[st] || st;
+  let badge={available:'<span class="badge available">Available</span>',soon:'<span class="badge soon">Expiring soon</span>',expired:'<span class="badge expired">Expired</span>',booked:'<span class="badge booked">Booked</span>',completed:'<span class="badge completed">Completed</span>'}[st] || st;
+  if(isCancelledCredit(c)) badge='<span class="badge expired">Cancelled</span>'; // Dec 2026: cancelled by front desk
   let detail='—';
   if(c.redeemedSessionId){
     const sess=findSession(c.redeemedSessionId);
@@ -11962,7 +12013,9 @@ function creditReportRowHtml(c){
     }
   }
   if(st!=='completed') more.push('<button onclick="openExtendCredit(\''+c.id+'\')">Extend expiry date</button>');
-  if(removable) more.push('<button class="danger" onclick="removeCredit(\''+c.id+'\')">Remove credit</button>');
+  const upcomingMk=creditUpcomingMakeUp(c);
+  if((c.status==='available' && !c.redeemedSessionId) || upcomingMk) more.push('<button onclick="cancelCredit(\''+c.id+'\')">Cancel credit'+(upcomingMk?' (and its make-up)':'')+'</button>'); // Dec 2026
+  if(removable || upcomingMk) more.push('<button class="danger" onclick="removeCredit(\''+c.id+'\')">Delete credit…</button>');
   const menu = more.length? '<details class="row-menu"><summary title="More actions">⋯</summary><div class="row-menu-list">'+more.join('')+'</div></details>' : '';
   return '<tr><td>'+fmtShort(c.issuedDate)+'</td><td>'+fmtShort(c.expiryDate)+'</td><td>'+badge+(c.status==='available'? ' <span class="small muted">'+creditMinutesLeft(c)+' min'+(creditPartlyUsed(c)? ' left' : '')+'</span>' : '')+'</td><td class="small">'+creditSourceLabel(c)+'</td><td class="small">'+detail+'</td>'
     +'<td class="credit-actions">'+main+menu+'</td></tr>';
