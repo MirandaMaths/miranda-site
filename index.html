@@ -4746,6 +4746,22 @@ function confirmBooking(){
 function markStatus(sessionId, status){
   const sess=findSession(sessionId);
   if(status==='cancelled' || status==='excused' || status==='no-show') returnTopUpLocally(sess); // +30 minutes back on the credit (Oct 2026)
+  // A make-up excused or cancelled (Dec 2026): its own credit goes back, same expiry — no new credit.
+  // (A no-show still uses it up.)
+  if((status==='excused' || status==='cancelled') && makeUpCreditFor(sess)){
+    sess.status=status;
+    if(status==='cancelled') sess.oneOffCancel=true;
+    const mc=returnMakeUpCreditLocally(sess);
+    dbWrite('cancelling a make-up and returning its credit', function(){
+      return supabaseClient.from('sessions').update(status==='cancelled'? {status, one_off_cancel:true} : {status}).eq('id', sess.id).then(function(r){
+        if(r.error) return r;
+        return supabaseClient.from('credits').update({status:mc.status, redeemed_session_id:null}).eq('id', mc.id);
+      });
+    });
+    toast(findStudent(sess.studentId).name+'\'s make-up on '+fmtShort(sess.date)+' is cancelled. '+makeUpCreditReturnedNote(mc), 6000);
+    render();
+    return;
+  }
   sess.status=status;
   if(status==='cancelled') sess.oneOffCancel=true; // keeps auto-booking from re-booking it (Oct 2026)
   dbWrite('updating attendance', function(){ return supabaseClient.from('sessions').update(status==='cancelled'? {status, one_off_cancel:true} : {status}).eq('id', sess.id); });
@@ -4778,6 +4794,17 @@ function markStatus(sessionId, status){
 function parentCancelSession(sessionId){
   const sess=findSession(sessionId);
   if(!sess || sess.status!=='scheduled') return;
+  // A make-up (Dec 2026): its own credit goes back to available, same expiry — no new credit.
+  const mkCredit=makeUpCreditFor(sess);
+  if(mkCredit){
+    const st=findStudent(sess.studentId);
+    const lapsed=toKey(mkCredit.expiryDate)<toKey(simNow());
+    if(!confirm('Cancel '+st.name+'\'s make-up on '+fmtLong(sess.date)+' at '+minToLabel(sess.start)+'?\n\n'+(lapsed? 'The make-up credit it used expired on '+fmtShort(mkCredit.expiryDate)+', so it can\'t be used again.' : 'The make-up credit goes back to available so you can book another time — it still expires '+fmtShort(mkCredit.expiryDate)+'.'))) return;
+    returnTopUpLocally(sess);
+    cancelMakeUp(mkCredit.id);
+    render();
+    return;
+  }
   const now=simNow();
   const pastCutoff = toKey(sess.date)===toKey(now) && sameDayMakeUpCutoffPassed();
   const student=findStudent(sess.studentId);
@@ -4820,11 +4847,56 @@ function openReschedule(sessionId){
   state.parentRescheduleSessionId=sessionId; state.parentBookingCreditId=null; state.parentBookingWeek=0; render();
 }
 function closeReschedule(){ state.parentRescheduleSessionId=null; render(); }
+// A booked make-up being cancelled, by anyone (Dec 2026, per Allie: "if you cancel a booked credit,
+// then it becomes available with an expiry ... this is what should happen when anyone cancels a
+// booked makeup session"): the credit it used goes back to available with its original expiry
+// (or expired, if that date has passed) instead of a new credit being issued. Returns that credit
+// (already updated here) or null if the session wasn't a make-up. The caller saves the session's
+// cancellation first, then the credit update (the database only lets a credit be returned once its
+// session is cancelled).
+function makeUpCreditFor(sess){
+  if(!sess || !sess.creditId) return null;
+  const c=findCredit(sess.creditId);
+  return (c && c.redeemedSessionId===sess.id)? c : null;
+}
+function returnMakeUpCreditLocally(sess){
+  const c=makeUpCreditFor(sess); if(!c) return null;
+  c.status = toKey(c.expiryDate)<toKey(simNow())? 'expired' : 'available';
+  c.redeemedSessionId=null;
+  return c;
+}
+function makeUpCreditReturnedNote(c){
+  return c.status==='available'? 'The make-up credit is back to available — expires '+fmtShort(c.expiryDate)+'.' : 'The make-up credit expired '+fmtShort(c.expiryDate)+', so it can\'t be used again unless the centre extends it.';
+}
 function rescheduleToSlot(sessionId, dateKey, start, duration, podId, instructorId, online){
   const old=findSession(sessionId);
   if(!old || old.status!=='scheduled'){ state.parentRescheduleSessionId=null; render(); return; }
   if(toKey(old.date)===toKey(simNow()) && sameDayMakeUpCutoffPassed()){ state.parentRescheduleSessionId=null; toast('It\'s now past 10:00am on the day of this session, so it can no longer be rescheduled.', 6000); return; }
   if(!ratioHasRoom(dateKey, Number(start), Number(duration), !!online)){ toast('That time just filled up — pick another time.'); return; }
+  // Rescheduling a make-up (Dec 2026): it moves on the same credit, same expiry — no new credit.
+  const mkCredit=makeUpCreditFor(old);
+  if(mkCredit){
+    returnTopUpLocally(old);
+    old.status='cancelled';
+    const ns={id:newId()||('sess'+(nextSessionId++)), studentId:old.studentId, podId: online? null : (podId||null), instructorId:instructorId||null, instructorId2:null, handoff:null, online:!!online, date:new Date(dateKey), start:Number(start), duration:Number(duration), status:'scheduled', bookedBy:'parent', creditId:mkCredit.id};
+    sessions.push(ns);
+    mkCredit.status='redeemed'; mkCredit.redeemedSessionId=ns.id;
+    dbWrite('rescheduling a make-up', function(){
+      return supabaseClient.from('sessions').update({status:'cancelled'}).eq('id', old.id).then(function(r){
+        if(r.error) return r;
+        return supabaseClient.from('credits').update({status:'available', redeemed_session_id:null}).eq('id', mkCredit.id);
+      }).then(function(r){
+        if(r.error) return r;
+        return supabaseClient.from('sessions').insert({id:ns.id, student_id:ns.studentId, pod_id:ns.podId, instructor_id:ns.instructorId, instructor_id_2:null, handoff_min:null, online:ns.online, the_date:toKey(ns.date), start_min:ns.start, duration:ns.duration, status:ns.status, booked_by:ns.bookedBy, credit_id:ns.creditId});
+      }).then(function(r){
+        if(r.error) return r;
+        return supabaseClient.from('credits').update({status:'redeemed', redeemed_session_id:ns.id}).eq('id', mkCredit.id);
+      });
+    });
+    state.parentRescheduleSessionId=null;
+    toast('Rescheduled — '+findStudent(old.studentId).name+'\'s make-up on '+fmtShort(old.date)+' has moved to '+fmtShort(ns.date)+', '+rangeLabel(ns.start,ns.duration)+(ns.online? ' (Online).' : '.'), 6000);
+    return;
+  }
   const issued=old.date, expiry=addMonths(issued,3);
   returnTopUpLocally(old);
   old.status='cancelled'; old.parentCancelled=true;
@@ -9616,7 +9688,7 @@ function summerAttendStatus(student, tb){
   if(skip) return {key:'skip', html:'<span class="badge expired">'+skip+'</span>'};
   const used=studentTermBreakUsed(tb, student.id), total=studentTermBreakCredits(tb, student.id);
   if(used===0) return {key:'notset', html:'<span class="badge soon">Not set yet</span>'};
-  return {key:'set', html:'<span class="badge available">Set</span>'+(used>total? ' <span class="small muted">('+(used-total)+' over allowance)</span>' : '')};
+  return {key:'set', html:'<span class="badge available">Set</span>'};
 }
 function renderSummerAttendancePanel(){
   const tb=summerBreakForBooking(true);
@@ -9646,7 +9718,7 @@ function renderSummerAttendancePanel(){
       return '<tr><td><b>'+s.name+'</b></td>'
         +'<td class="small">'+(s.sessionsPerWeek||0)+'x/week</td>'
         +'<td class="small">'+(picks.length? picks.map(function(p){ return p.weekday+' '+minToLabel(p.start); }).join(', ') : '<span class="muted">—</span>')+'</td>'
-        +'<td class="small">'+studentTermBreakUsed(tb, s.id)+' of '+studentTermBreakCredits(tb, s.id)+'</td>'
+        +'<td class="small">'+Math.min(studentTermBreakUsed(tb, s.id), studentTermBreakCredits(tb, s.id))+' of '+studentTermBreakCredits(tb, s.id)+'</td>'
         +'<td>'+r.st.html+'</td>'
         +'<td><button class="btn sm" onclick="openSummerAttendForm(\''+s.id+'\')">Manage</button></td></tr>';
     }).join('')
@@ -9875,7 +9947,7 @@ function renderSummerAttendModal(){
     .sort(function(a,b){ return toKey(a.date).localeCompare(toKey(b.date)) || a.start-b.start; });
   let html='<div class="overlay" onclick="if(event.target===this) closeSummerAttendForm()"><div class="modal">';
   html+='<h3>'+student.name+' — summer days</h3>';
-  html+='<p class="small muted">'+tb.label+', '+fmtShort(tb.startDate)+'–'+fmtShort(tb.endDate)+' · normally '+(student.sessionsPerWeek||0)+'x/week · '+studentTermBreakUsed(tb, student.id)+' of '+studentTermBreakCredits(tb, student.id)+' summer sessions booked</p>';
+  html+='<p class="small muted">'+tb.label+', '+fmtShort(tb.startDate)+'–'+fmtShort(tb.endDate)+' · normally '+(student.sessionsPerWeek||0)+'x/week · '+Math.min(studentTermBreakUsed(tb, student.id), studentTermBreakCredits(tb, student.id))+' of '+studentTermBreakCredits(tb, student.id)+' summer sessions booked</p>';
   if(skip) html+='<div class="banner warn">'+skip+' — they don\'t need summer days, but you can still book them.</div>';
   // Summer allowance set by hand (Dec 2026, per Allie: "make it so we can adjust the number of summer
   // credits they get").
