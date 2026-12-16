@@ -3479,6 +3479,7 @@ function savePlanChange(){
     }
   });
   if(deleteIds.length) sessions=sessions.filter(function(s){ return deleteIds.indexOf(s.id)===-1; });
+  const capped= stopped? capCreditsAtLastSession(student, f.effectiveFrom) : null;
 
   dbWrite('scheduling a plan change', function(){
     // Deleting any existing row for this exact date first (cascades its own recurring rows) keeps
@@ -3496,7 +3497,7 @@ function savePlanChange(){
   });
   regenerateAllRecurring();
   toast(student.name+(stopped
-    ? ' scheduled to stop attending from '+fmtShort(new Date(f.effectiveFrom))+'.'
+    ? ' scheduled to stop attending from '+fmtShort(new Date(f.effectiveFrom))+'.'+(capped.count? ' Their make-up credits now expire on their last session, '+fmtShort(new Date(capped.lastKey))+'.' : '')
     : '’s schedule changing to '+change.sessionsPerWeek+'x/week'+(change.duration? ', '+change.duration+' min sessions (was '+lenFrom+')' : '')+' from '+fmtShort(new Date(f.effectiveFrom))+'.')
     +(movedCount? (stopped
       ? ' '+movedCount+' upcoming session'+(movedCount===1?'':'s')+' cleared (standing ones removed, any one-off bookings kept as cancelled).'
@@ -3514,6 +3515,31 @@ function cancelPlanChange(studentId, effectiveFromKey){
   render();
 }
 
+// Make-ups must be used during the enrolment (Dec 2026, per Allie): when a child is finishing up,
+// every make-up credit of theirs expires on their last regular session, if that's sooner than its
+// own expiry. A make-up already booked after that still goes ahead; but if it's cancelled, the
+// credit has expired and nothing comes back. Front desk can still extend a credit by hand.
+function studentLastRegularDayKey(studentId, stopKey){
+  let last=null;
+  sessions.forEach(function(s){
+    if(s.studentId!==studentId || !s.recurring || s.status==='cancelled') return;
+    const k=toKey(s.date); if(k<stopKey && (!last || k>last)) last=k;
+  });
+  return last || toKey(addDays(new Date(stopKey),-1));
+}
+function capCreditsAtLastSession(student, stopKey){
+  const lastKey=studentLastRegularDayKey(student.id, stopKey);
+  let n=0;
+  credits.forEach(function(c){
+    if(c.studentId!==student.id || toKey(c.expiryDate)<=lastKey) return;
+    if(c.status==='redeemed' && c.redeemedSessionId && !creditUpcomingMakeUp(c)) return; // already used
+    c.expiryDate=new Date(lastKey); n++;
+    if(c.status==='available' && lastKey<toKey(simNow())) c.status='expired';
+    const st=c.status;
+    dbWrite('ending a make-up credit on the last session', function(){ return supabaseClient.from('credits').update({expiry_date:lastKey, status:st}).eq('id', c.id); });
+  });
+  return {count:n, lastKey:lastKey};
+}
 // Same underlying mechanism as savePlanChange()'s "stop attending" mode, just invoked from
 // approving a parent's cancel-enrolment request rather than from front desk's own form.
 function applyStopEnrollment(student, effectiveFrom, note){
@@ -3552,6 +3578,7 @@ function applyStopEnrollment(student, effectiveFrom, note){
     }
   });
   sessions=sessions.filter(function(s){ return deleteIds.indexOf(s.id)===-1; });
+  const capped=capCreditsAtLastSession(student, effKey);
   dbWrite('scheduling enrolment end', function(){
     return supabaseClient.from('student_plan_changes').delete().eq('student_id', student.id).eq('effective_from', effKey).then(function(){
       return supabaseClient.from('student_plan_changes').insert({id:change.id, student_id:student.id, effective_from:effKey, stopped:true, sessions_per_week:0});
@@ -3561,7 +3588,7 @@ function applyStopEnrollment(student, effectiveFrom, note){
   const leftCredits=credits.filter(function(c){ return c.studentId===student.id && creditDisplayStatus(c)!=='expired' && (c.status==='available' || (c.status==='redeemed' && c.redeemedSessionId)); });
   const unused=leftCredits.filter(function(c){ return c.status==='available'; }).length;
   toast(student.name+' scheduled to stop attending from '+fmtShort(effectiveFrom)+(deletedCount? ' — '+deletedCount+' upcoming session(s) cleared (standing ones removed, any one-off bookings kept as cancelled).' : '.')
-    +(unused? ' They still have '+unused+' unused make-up credit'+(unused===1?'':'s')+' — those can still be booked after their last day, until they expire.' : '')
+    +(unused? ' They still have '+unused+' unused make-up credit'+(unused===1?'':'s')+' — these now expire on their last session, '+fmtShort(new Date(capped.lastKey))+'.' : '')
     +(note? ' Parent\'s note: '+note : ''), unused? 9000 : undefined);
   return change;
 }
@@ -6169,7 +6196,7 @@ function cancelMakeUp(creditId){
       return supabaseClient.from('credits').update({status:credit.status, redeemed_session_id:null}).eq('id', credit.id);
     });
   });
-  if(expired) toast('That credit\'s 3-month window (from the originally missed session) has already passed, so it could not be restored.');
+  if(expired) toast('Make-up cancelled. Its credit expired on '+fmtShort(credit.expiryDate)+', so it can\'t be used again.', 6000);
   else toast('Make-up cancelled — the credit is available to rebook.');
 }
 
