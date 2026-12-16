@@ -5022,8 +5022,18 @@ function cancelCredit(id){
   const mk=creditUpcomingMakeUp(c);
   if(!mk && (c.redeemedSessionId || c.status!=='available')) return;
   const student=findStudent(c.studentId);
+  // A booked credit (Dec 2026, per Allie: "if you cancel a booked credit, then it becomes available
+  // with an expiry"): the make-up is cancelled and the credit goes back to available, same expiry.
+  if(mk){
+    const lapsed=toKey(c.expiryDate)<toKey(simNow());
+    if(!confirm('Cancel '+(student?student.name+'\'s':'this')+' make-up on '+fmtLong(mk.date)+' at '+minToLabel(mk.start)+'?\n\n'
+      +(lapsed? 'The credit expired on '+fmtShort(c.expiryDate)+', so it won\'t be usable again unless you extend it.' : 'The credit goes back to available to book another time — it still expires '+fmtShort(c.expiryDate)+'.'))) return;
+    returnTopUpLocally(mk);
+    cancelMakeUp(c.id);
+    render();
+    return;
+  }
   if(!confirm('Cancel this make-up credit for '+(student?student.name:'this student')+' (issued '+fmtShort(c.issuedDate)+')?'
-    +(mk? '\n\nIt\'s booked for '+fmtLong(mk.date)+' at '+minToLabel(mk.start)+' — that make-up session will be cancelled too.' : '')
     +'\n\nIt can\'t be used any more, but stays in their history marked "Cancelled".')) return;
   const today=new Date(toKey(simNow()));
   c.status='expired';
@@ -12014,7 +12024,7 @@ function creditReportRowHtml(c){
   }
   if(st!=='completed') more.push('<button onclick="openExtendCredit(\''+c.id+'\')">Extend expiry date</button>');
   const upcomingMk=creditUpcomingMakeUp(c);
-  if((c.status==='available' && !c.redeemedSessionId) || upcomingMk) more.push('<button onclick="cancelCredit(\''+c.id+'\')">Cancel credit'+(upcomingMk?' (and its make-up)':'')+'</button>'); // Dec 2026
+  if((c.status==='available' && !c.redeemedSessionId) || upcomingMk) more.push('<button onclick="cancelCredit(\''+c.id+'\')">'+(upcomingMk?'Cancel booking (credit back to available)':'Cancel credit')+'</button>'); // Dec 2026
   if(removable || upcomingMk) more.push('<button class="danger" onclick="removeCredit(\''+c.id+'\')">Delete credit…</button>');
   const menu = more.length? '<details class="row-menu"><summary title="More actions">⋯</summary><div class="row-menu-list">'+more.join('')+'</div></details>' : '';
   return '<tr><td>'+fmtShort(c.issuedDate)+'</td><td>'+fmtShort(c.expiryDate)+'</td><td>'+badge+(c.status==='available'? ' <span class="small muted">'+creditMinutesLeft(c)+' min'+(creditPartlyUsed(c)? ' left' : '')+'</span>' : '')+'</td><td class="small">'+creditSourceLabel(c)+'</td><td class="small">'+detail+'</td>'
