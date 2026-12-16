@@ -1818,6 +1818,13 @@ function summerSkipReason(student, tb){
   if(student.stoppedFrom && toKey(student.stoppedFrom)<=toKey(tb.startDate)) return 'Enrolment ends before summer';
   if(studentPlanOn(student.id, tb.startDate).stopped) return 'Enrolment ends before summer';
   if(holdsCoverRange(student.holds, tb.startDate, tb.endDate)) return 'On hold all summer';
+  // Dec 2026, per Allie: "still call it on hold for all summer even if the dates dont align perfect.
+  // So if they miss all of their sessions then its the same" (found with Naimal & Bassam: hold from
+  // Sat 19 Dec, summer from Fri 18 Dec, Thursday kids) — a hold over summer that leaves none of
+  // their usual summer sessions counts as all summer.
+  const startK=toKey(tb.startDate), endK=toKey(tb.endDate);
+  if((student.holds||[]).some(function(h){ return toKey(h.start)<=endK && toKey(h.end)>=startK; })
+     && studentTermBreakUsualCredits(tb, student.id)===0) return 'On hold all summer';
   if(!(student.sessionsPerWeek>0)) return 'No regular sessions';
   return null;
 }
