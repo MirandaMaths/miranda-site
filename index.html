@@ -9895,6 +9895,53 @@ function summerWeekMondays(tb){
   return out;
 }
 function setSummerShiftWeek(i){ state.summerShiftWeek=i; render(); }
+// Summer expected headcount (Dec 2026, per Allie): like the Schedule tab's Expected headcount, but
+// over summer opening hours and any summer week. Kids physically in the centre per 15-min slot,
+// per room; online sessions and cancellations aren't counted.
+function summerHeadcountWeekIndex(tb){
+  const weeks=summerWeekMondays(tb);
+  if(state.summerHeadcountWeek==null){
+    const k=toKey(getMonday(simNow()));
+    const i=weeks.findIndex(function(m){ return toKey(m)===k; });
+    state.summerHeadcountWeek= i>=0? i : 0;
+  }
+  return Math.min(Math.max(state.summerHeadcountWeek,0), weeks.length-1);
+}
+function setSummerHeadcountWeek(i){ state.summerHeadcountWeek=i; render(); }
+function renderSummerHeadcountGrid(){
+  const tb=summerBreakForBooking(true); if(!tb) return '';
+  const monday=summerWeekMondays(tb)[summerHeadcountWeekIndex(tb)];
+  const dates=[0,1,2,3,4].map(function(i){ return addDays(monday,i); })
+    .filter(function(d){ return toKey(d)>=toKey(tb.startDate) && toKey(d)<=toKey(tb.endDate); });
+  const slots=[];
+  for(let t=tb.morningStart; t<tb.morningEnd; t+=15) slots.push(t);
+  let html='<div style="overflow-x:auto"><table style="margin-bottom:12px"><tr><th>Day</th><th title="Different kids in the centre that day">Kids</th>'
+    + slots.map(function(t){ return '<th>'+minToLabel(t)+'</th>'; }).join('') + '</tr>';
+  dates.forEach(function(date){
+    const wd=WEEKDAY_KEYS[(date.getDay()+6)%7];
+    const label='<td><b>'+wd+'</b> <span class="small muted">'+date.toLocaleDateString('en-AU',{month:'short',day:'numeric'})+'</span></td>';
+    if(isClosedDate(date)){ html+='<tr>'+label+'<td colspan="'+(slots.length+1)+'" class="small muted">Closed</td></tr>'; return; }
+    const dayList=scheduleListForDay(toKey(date)).filter(function(s){ return !s.online && sessionTakesSeat(s) && s.start<tb.morningEnd && s.start+s.duration>tb.morningStart; });
+    const kids={}; dayList.forEach(function(s){ kids[s.studentId]=1; });
+    let peak=0;
+    const counts=slots.map(function(t){ const c=dayList.filter(function(s){ return s.start<t+15 && t<s.start+s.duration; }).length; if(c>peak) peak=c; return c; });
+    html+='<tr>'+label+'<td style="text-align:center"><b>'+Object.keys(kids).length+'</b></td>'
+      + counts.map(function(c){ return '<td class="'+(c===0?'muted':'')+'" style="text-align:center'+(c && c===peak?';font-weight:700':'')+'">'+c+'</td>'; }).join('')
+      + '</tr>';
+  });
+  return html+'</table></div>';
+}
+function renderSummerHeadcountPanel(){
+  const tb=summerBreakForBooking(true);
+  let html=sectionOpen('summerHeadcount','Expected headcount');
+  if(!tb) return html+'<div class="empty-note">No current or upcoming summer hours period.</div></div>';
+  const wi=summerHeadcountWeekIndex(tb);
+  html+='<p class="small muted">How many kids are expected to physically be in the centre, in 15-min slots across summer hours ('+minToLabel(tb.morningStart)+'–'+minToLabel(tb.morningEnd)+'). "Kids" is how many different children come that day; the busiest time each day is in bold. Online sessions aren\'t counted.</p>';
+  html+='<div style="display:flex;gap:6px;flex-wrap:wrap;margin-bottom:10px">'
+    + summerWeekMondays(tb).map(function(m,i){ return '<button class="btn sm'+(i===wi?' primary':' ghost')+'" onclick="setSummerHeadcountWeek('+i+')">Week of '+fmtShort(m)+'</button>'; }).join('')
+    + '</div>';
+  return html+roomBlocks(renderSummerHeadcountGrid)+'</div>';
+}
 function renderSummerShiftTimesPanel(){
   const tb=summerBreakForBooking(true);
   let html=sectionOpen('summerShiftTimes','Summer shift times');
@@ -10304,6 +10351,7 @@ function renderStaff(){
     html+=renderTermBreaksPanel();
     html+=renderSummerAttendancePanel(); // Nov 2026
     html+=renderSummerShiftTimesPanel(); // Nov 2026
+    html+=renderSummerHeadcountPanel(); // Dec 2026
     // One child's summer days, and the booking screens it opens on top.
     html+=renderSummerAttendModal();
     html+=renderTermBreakRecurringModal();
