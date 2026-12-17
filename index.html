@@ -3702,7 +3702,14 @@ function newYearDaysStatus(student){
   return (p.recurring||[]).length? 'set' : 'needs';
 }
 function newYearSlotOpen(weekday, start, duration, excludeStudentId){
-  const k=newYearStartKey(); if(!k) return false;
+  const load=newYearDayLoad(weekday, excludeStudentId); if(!load) return false;
+  let min=Infinity;
+  for(let i=ratioIdx(start); i<ratioIdx(start+duration); i++) min=Math.min(min, load.cap[i]-load.kids[i]);
+  return min!==Infinity && min>0;
+}
+// Places and kids at each moment of a weekday's first new-year occurrence, from everyone's plan.
+function newYearDayLoad(weekday, excludeStudentId){
+  const k=newYearStartKey(); if(!k) return null;
   const date=nextRegularOccurrence(weekday, new Date(k)), dk=toKey(date);
   const day=ratioDay(dk, true);
   const n=day.capIn.length, kids=new Array(n).fill(0);
@@ -3717,9 +3724,52 @@ function newYearSlotOpen(weekday, start, duration, excludeStudentId){
       for(let i=ratioIdx(r.start); i<ratioIdx(r.start+len) && i<n; i++) kids[i]++;
     });
   });
-  let min=Infinity;
-  for(let i=ratioIdx(start); i<ratioIdx(start+duration); i++) min=Math.min(min, day.capIn[i]-kids[i]);
-  return min!==Infinity && min>0;
+  return {date:date, cap:day.capIn, kids:kids};
+}
+// The new-year rostered shifts grid (Dec 2026, per Allie: "i need a grid for regular rostered shifts
+// for 2027, so i can make pods available for parents to book into"). Same layout as Regular rostered
+// shifts, but read as of each weekday's first day back; a click opens the same editor with changes
+// starting from that date. The last row shows the busiest moment of each day from the kids' new-year picks.
+function renderNewYearShiftsGrid(){
+  const k=newYearStartKey(); if(!k) return '<div class="empty-note">No summer period set, so there\'s no new-year start date yet.</div>';
+  let html='<div style="overflow-x:auto"><table style="margin-bottom:12px"><tr><th>Pod</th>'
+    + WEEKDAY_KEYS.map(function(wd){ return '<th>'+wd+' <span class="small muted">'+fmtShort(nextRegularOccurrence(wd, new Date(k)))+'</span></th>'; }).join('')
+    + '</tr>';
+  pods.forEach(function(pod){
+    html+='<tr><td><b>'+pod.name+'</b></td>';
+    WEEKDAY_KEYS.forEach(function(wd){
+      const occurrence=nextRegularOccurrence(wd, new Date(k));
+      const blocks=podBlocksForDay(pod.id, wd);
+      let summary, tone='';
+      if(blocks.length===0){ summary='Closed'; tone='color:var(--text-muted)'; }
+      else {
+        summary=blocks.map(function(b){
+          const instrId=blockInstructorOngoing(b, occurrence);
+          return (instrId? findInstructor(instrId).name : (blockOpenTbcOn(b, occurrence)? 'Staff TBC' : 'Unassigned'))+' '+blockRangeLabel(b);
+        }).join(' → ');
+        tone= summary.indexOf('Unassigned')>=0? 'color:var(--danger)' : (summary.indexOf('Staff TBC')>=0? 'color:var(--warning)' : '');
+      }
+      html+='<td style="cursor:pointer;'+tone+'" onclick="openPodAssignForm(\''+pod.id+'\',\''+wd+'\',\''+k+'\')" title="Change '+pod.name+'\'s '+wd+' shifts from '+fmtShort(new Date(k))+'">'+summary+'</td>';
+    });
+    html+='</tr>';
+  });
+  html+='<tr><td><b>Busiest time</b></td>'+WEEKDAY_KEYS.map(function(wd){
+    const load=newYearDayLoad(wd); if(!load) return '<td></td>';
+    let best=-1, at=-1;
+    for(let i=0;i<load.kids.length;i++){ if(load.kids[i]>best || (load.kids[i]===best && load.cap[i]<load.cap[at])){ best=load.kids[i]; at=i; } }
+    if(best<=0) return '<td class="small muted">No kids yet</td>';
+    const full=best>=load.cap[at];
+    return '<td class="small"'+(full?' style="color:var(--danger)"':'')+'><b>'+best+'</b> kid'+(best===1?'':'s')+', '+load.cap[at]+' places<br><span class="muted">at '+minToLabel(at*RATIO_STEP)+'</span></td>';
+  }).join('')+'</tr>';
+  html+='</table></div>';
+  return html;
+}
+function renderNewYearShiftsPanel(){
+  const k=newYearStartKey();
+  return sectionOpen('newYearShifts', (newYearLabel()||'New year')+' rostered shifts')
+    +'<p class="small muted">Who runs each Pod from '+(k? fmtLong(new Date(k)) : 'the first day back')+'. Click a cell to change it from that date. To let parents book into a Pod before you choose staff, add a shift (or tick "staff TBC" on one with nobody on) — each shift opens 8 places. <span style="color:var(--warning)">Staff TBC</span> is open with no staff yet; <span style="color:var(--danger)">Unassigned</span> means nobody on and not open. The last row is the busiest moment from the '+newYearLabel()+' days families have picked so far.</p>'
+    +roomBlocks(renderNewYearShiftsGrid)
+    +'</div>';
 }
 function openNewYearDaysForm(studentId){
   const student=findStudent(studentId), k=newYearStartKey();
@@ -6385,10 +6435,12 @@ function removeStaffOneOff(staffId, idx){
 // "assign someone new, starting when" mini-form, until it's saved into that block's history —
 // which is exactly how a front-desk staffer lines up a replacement for an exact existing shift
 // starting from a future date, without disturbing who's covering it until then.
-function openPodAssignForm(podId, weekday){
+// fromKey (Dec 2026): opened from the new-year rostered shifts grid — changes default to the first
+// day back, and "Currently" reads as of then.
+function openPodAssignForm(podId, weekday, fromKey){
   const drafts={};
-  podBlocksForDay(podId, weekday).forEach(function(b){ drafts[b.id]={instructorId:'', effectiveFrom:toKey(simNow())}; });
-  state.podAssignForm={podId, weekday, drafts, error:''};
+  podBlocksForDay(podId, weekday).forEach(function(b){ drafts[b.id]={instructorId:'', effectiveFrom:fromKey||toKey(simNow())}; });
+  state.podAssignForm={podId, weekday, drafts, error:'', fromKey:fromKey||null};
   render();
 }
 function closePodAssignForm(){ state.podAssignForm=null; render(); }
@@ -6504,7 +6556,9 @@ function clearDayOverride(podId, dateKey){
 function addPodShiftBlock(podId, weekday){
   const blocks=podBlocksForDay(podId, weekday);
   const lastEnd = blocks.length? blocks[blocks.length-1].end : CENTER_OPEN;
-  let block={id:newId()||('blk'+(nextBlockId++)), start:Math.min(lastEnd, CENTER_CLOSE-START_STEP), end:Math.min(lastEnd+60, CENTER_CLOSE), closesLate:false, assignments:[], oneOffCoverage:[]};
+  const fromKey=state.podAssignForm && state.podAssignForm.fromKey;
+  // A shift added from the new-year grid starts open for bookings, staff TBC (Dec 2026).
+  let block={id:newId()||('blk'+(nextBlockId++)), start:Math.min(lastEnd, CENTER_CLOSE-START_STEP), end:Math.min(lastEnd+60, CENTER_CLOSE), closesLate:false, assignments:[], oneOffCoverage:[], openTbc:!!fromKey};
   // A Section's extra shift is usually a second instructor for the same hours, so start it as a copy
   // of the last one's times (front desk can still change them).
   if(SECTION_MODE && blocks.length){
@@ -6515,9 +6569,10 @@ function addPodShiftBlock(podId, weekday){
   if(!podSchedule[podId][weekday]) podSchedule[podId][weekday]=[];
   podSchedule[podId][weekday].push(block);
   dbWrite('adding a shift block', function(){ return supabaseClient.from('pod_shift_blocks').insert({
-    id:block.id, pod_id:podId, weekday:weekday, start_min:block.start, end_min:block.end, closes_late:!!block.closesLate
+    id:block.id, pod_id:podId, weekday:weekday, start_min:block.start, end_min:block.end, closes_late:!!block.closesLate, open_tbc:!!block.openTbc
   }); });
-  state.podAssignForm.drafts[block.id]={instructorId:'', effectiveFrom:toKey(simNow())};
+  state.podAssignForm.drafts[block.id]={instructorId:'', effectiveFrom:fromKey||toKey(simNow())};
+  clearRatioCache();
   state.podAssignForm.error='';
   regenerateAllRecurring();
   render();
@@ -10361,6 +10416,7 @@ function renderStaff(){
       +roomBlocks(renderExpectedHeadcountGrid)
       +'</div>';
 
+    html+=renderNewYearShiftsPanel(); // Dec 2026 — next year's roster, so Pods can be opened for bookings
     html+=renderNewYearDaysPanel(); // Dec 2026 — next year's regular days, with the other regular-schedule tools
     html+=renderWaitlistPanel();
 
@@ -10449,10 +10505,12 @@ function renderPodAssignModal(){
   const f=state.podAssignForm;
   if(!f) return '';
   const pod=findPod(f.podId);
-  const now=simNow();
+  // From the new-year grid, everything reads as of the first day back (Dec 2026).
+  const now= f.fromKey? nextRegularOccurrence(f.weekday, new Date(f.fromKey)) : simNow();
   const blocks=podBlocksForDay(f.podId, f.weekday);
   let html='<div class="overlay" onclick="if(event.target===this) closePodAssignForm()"><div class="modal">';
-  html+='<h3>Assign '+pod.name+' — '+f.weekday+'</h3>';
+  html+='<h3>Assign '+pod.name+' — '+f.weekday+(f.fromKey? ' ('+new Date(f.fromKey).getFullYear()+')' : '')+'</h3>';
+  if(f.fromKey) html+='<div class="banner info">Showing this Pod as of '+fmtLong(now)+'. Changes here start from '+fmtShort(new Date(f.fromKey))+'. New shifts start ticked "staff TBC" so parents can book in before you choose staff. Shift times and the TBC tick are the same all year.</div>';
   html+= SECTION_MODE
     ? '<p>Who runs this Section on '+f.weekday+'s, and when. Add another shift for a <b>second instructor</b> (it starts with the same hours — change them if they work different times), or to hand the Section to someone else later in the day. An instructor can also be on another Section at the same time. You can line up a replacement for a shift from a future date without disturbing who\'s covering it until then.</p>'
     : '<p>Who runs this Pod on '+f.weekday+'s, and when. Add another shift to hand the Pod off to a different instructor partway through the day — or line up a replacement for an existing shift starting from a future date, without disturbing who\'s covering it until then.</p>';
@@ -10473,7 +10531,7 @@ function renderPodAssignModal(){
     // line alone.
     const nextOccurrence=nextRegularOccurrence(f.weekday, now);
     const ongoingAtNextOccurrence=blockInstructorOngoing(b, nextOccurrence);
-    const gridShowsDifferentName = ongoingAtNextOccurrence!==currentId;
+    const gridShowsDifferentName = !f.fromKey && ongoingAtNextOccurrence!==currentId;
 
     html+='<div class="pod-card" style="margin-bottom:10px">';
     html+='<div class="block-row">'
