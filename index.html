@@ -1166,6 +1166,15 @@ function termBreakOn(date){
   const dateKey=toKey(date);
   return termBreaks.find(function(t){ return toKey(t.startDate)<=dateKey && dateKey<=toKey(t.endDate); }) || null;
 }
+// The centre is closed in the afternoons during summer hours (Dec 2026, per Allie: "we are closed on
+// afternoons during summer hours, so they cant book that") — every booking (make-ups too) on a summer
+// day must sit inside the summer window. Returns a message if it doesn't, else null.
+function outsideSummerHours(dateKey, start, duration){
+  const tb=termBreakOn(new Date(dateKey)); if(!tb) return null;
+  start=Number(start); duration=Number(duration);
+  if(start>=tb.morningStart && start+duration<=tb.morningEnd) return null;
+  return fmtShort(new Date(dateKey))+' is a summer hours day — the centre is only open '+minToLabel(tb.morningStart)+'–'+minToLabel(tb.morningEnd)+'. Pick a time in that window.';
+}
 // Which instructor (if any) covers a given Pod on a given weekday for a specific term break —
 // deliberately just one flat instructor per Pod/weekday for the whole break, no handoffs and no
 // dated assignment history like the regular podSchedule blocks use, since this is a short one-off
@@ -1553,16 +1562,33 @@ function addTermBreak(label, startDate, endDate, morningStart, morningEnd){
   // correctly skips the rest of the range going forward.
   const startKey=toKey(t.startDate), endKey=toKey(t.endDate);
   let cancelled=0;
+  let returned=0;
   sessions.forEach(function(s){
-    if(s.status!=='scheduled' || !s.recurring) return;
+    if(s.status!=='scheduled') return;
     const dk=toKey(s.date);
     if(dk<startKey || dk>endKey) return;
+    if(!s.recurring){
+      // A one-off or make-up booked earlier for an afternoon that's now closed (Dec 2026, per Allie:
+      // "we are closed on afternoons during summer hours") — cancelled, and a make-up gets its credit back.
+      if(s.start>=t.morningStart && s.start+s.duration<=t.morningEnd) return;
+      s.status='cancelled';
+      const c=returnMakeUpCreditLocally(s);
+      if(c) returned++; else cancelled++;
+      dbWrite('cancelling an afternoon booking for summer hours', function(){
+        return supabaseClient.from('sessions').update({status:'cancelled'}).eq('id', s.id).then(function(r){
+          if(r.error || !c) return r;
+          return supabaseClient.from('credits').update({status:c.status, redeemed_session_id:null}).eq('id', c.id);
+        });
+      });
+      return;
+    }
     s.status='cancelled';
     cancelled++;
     dbWrite('cancelling a standing session for summer hours', function(){ return supabaseClient.from('sessions').update({status:'cancelled'}).eq('id', s.id); });
   });
   regenerateAllRecurring();
-  toast('Summer hours added: '+fmtShort(t.startDate)+'–'+fmtShort(t.endDate)+', '+minToLabel(t.morningStart)+'–'+minToLabel(t.morningEnd)+(cancelled>0? ' — '+cancelled+' already-booked standing session'+(cancelled===1?'':'s')+' in that range cleared (no make-up credit — parents can book a morning session instead).' : '.'));
+  toast('Summer hours added: '+fmtShort(t.startDate)+'–'+fmtShort(t.endDate)+', '+minToLabel(t.morningStart)+'–'+minToLabel(t.morningEnd)+(cancelled>0? ' — '+cancelled+' already-booked afternoon session'+(cancelled===1?'':'s')+' in that range cleared (parents can book a morning session instead).' : '.')
+    +(returned>0? ' '+returned+' afternoon make-up'+(returned===1?'':'s')+' cancelled and the credit'+(returned===1?'':'s')+' returned to rebook.' : ''), (cancelled||returned)? 9000 : undefined);
   return t;
 }
 function removeTermBreak(id){
@@ -4864,6 +4890,8 @@ function confirmBooking(){
   // A summer day booked by front desk (not with a make-up credit) is a summer session and uses up one
   // of the kid's summer allowance (Dec 2026, per Allie).
   const summerSess = !creditId && !!termBreakOn(date);
+  const shut=outsideSummerHours(dateKey, f.start, f.duration);
+  if(shut){ toast(shut, 7000); return; }
 
   if(studentOverlapClash(student.id, dateKey, f.start, f.duration, null)){
     toast('Blocked — '+student.name+' already has an overlapping session that day.');
@@ -5116,6 +5144,8 @@ function rescheduleToSlot(sessionId, dateKey, start, duration, podId, instructor
   const old=findSession(sessionId);
   if(!old || old.status!=='scheduled'){ state.parentRescheduleSessionId=null; render(); return; }
   if(toKey(old.date)===toKey(simNow()) && sameDayMakeUpCutoffPassed()){ state.parentRescheduleSessionId=null; toast('It\'s now past 10:00am on the day of this session, so it can no longer be rescheduled.', 6000); return; }
+  const shut=outsideSummerHours(dateKey, start, duration);
+  if(shut){ toast(shut, 7000); return; }
   if(!ratioHasRoom(dateKey, Number(start), Number(duration), !!online)){ toast('That time just filled up — pick another time.'); return; }
   // Rescheduling a make-up (Dec 2026): it moves on the same credit, same expiry — no new credit.
   const mkCredit=makeUpCreditFor(old);
@@ -6229,6 +6259,8 @@ function openSlotsForCreditHere(credit, weekOff, excludeSessionId){
 function bookSlot(creditId, dateKey, start, duration, podId, instructorId, online){
   const credit=findCredit(creditId);
   const student=findStudent(credit.studentId);
+  const shut=outsideSummerHours(dateKey, start, duration);
+  if(shut){ toast(shut, 7000); return; }
   // Rare race — someone else took the last place between opening the picker and clicking Book.
   // Re-checked against the centre-wide ratio (Oct 2026), same rule the picker used.
   const tbDay=termBreakOn(new Date(dateKey)); // summer day: summer seating decides (see openSlotsForCreditHere)
