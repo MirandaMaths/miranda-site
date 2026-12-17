@@ -1039,7 +1039,7 @@ function podShiftsOn(podId, date){
   const weekday=WEEKDAY_KEYS[(date.getDay()+6)%7];
   return podBlocksForDay(podId, weekday).map(function(b){
     const swap=(b.oneOffCoverage||[]).some(function(o){ return toKey(o.date)===toKey(date); });
-    return {start:b.start, end:b.end, closesLate:!!b.closesLate, instructorId:blockInstructorOn(b, date), oneOff:false, swap:swap};
+    return {start:b.start, end:b.end, closesLate:!!b.closesLate, instructorId:blockInstructorOn(b, date), oneOff:false, swap:swap, openTbc:blockOpenTbcOn(b, date)};
   });
 }
 
@@ -2251,6 +2251,17 @@ function blockInstructorOngoing(block, date){
   candidates.sort(function(a,b){ return toKey(a.effectiveFrom).localeCompare(toKey(b.effectiveFrom)); });
   return candidates[candidates.length-1].instructorId;
 }
+// "Open — staff to be confirmed" shifts (Dec 2026, per Allie: "make a pod available for parents to
+// book into, but not put staff in it until I see who is sitting in it"). A shift ticked open_tbc that
+// has nobody rostered on yet counts as staffed for booking and seats (8 places, like one instructor),
+// but no instructor is put on the kids' sessions. Once someone is assigned, they take over as normal.
+// An away instructor doesn't turn it back into TBC — that's a cover gap, as before.
+var TBC_STAFF='__tbc__';
+function blockOpenTbcOn(block, date){
+  if(!block || !block.openTbc) return false;
+  if((block.oneOffCoverage||[]).some(function(o){ return toKey(o.date)===toKey(date); })) return false;
+  return !blockInstructorOngoing(block, date);
+}
 // Which instructors have themselves declared availability covering this block's day/time as of a
 // given date — used to keep the "assign an instructor" picker limited to real candidates only.
 // Takes `weekday` explicitly rather than deriving it from `date.getDay()` (as instructorAvailabilityOn
@@ -2905,7 +2916,7 @@ function instructorCurrentWeeklyPattern(instructorId){
 function podBlockAt(podId, weekday, minute, date){
   const block=podBlocksForDay(podId, weekday).find(function(b){ return b.start<=minute && minute<b.end; });
   if(!block) return null;
-  return {start:block.start, end:block.end, instructorId:blockInstructorOn(block, date)};
+  return {start:block.start, end:block.end, instructorId:blockInstructorOn(block, date), openTbc:blockOpenTbcOn(block, date)};
 }
 // How far (in absolute minutes) a Pod's schedule covers a session starting at `start` on `date`,
 // before either the covering block ends or the session ends — whichever comes first. Returns
@@ -2915,7 +2926,7 @@ function podCoverageBoundary(podId, weekday, start, duration, date){
   const end=start+duration;
   const block=podBlockAt(podId, weekday, start, date);
   if(!block) return {boundary:start, instructorId:null};
-  return {boundary:Math.min(end, block.end), instructorId:block.instructorId};
+  return {boundary:Math.min(end, block.end), instructorId:block.instructorId, openTbc:!block.instructorId && block.openTbc};
 }
 
 // Full instructor coverage for a window in a Pod — including a handoff partway through if one
@@ -2969,7 +2980,7 @@ function podCoverageDetail(podId, weekday, start, duration, date){
     return {gapMinutes:duration-cv, ok:(duration-cv)<=UNATTENDED_TOLERANCE_MIN, primaryInstructorId: cv>0? sh.instructorId : null, secondaryInstructorId:null, handoffAt:null};
   }
   const segs=podBlocksForDay(podId, weekday)
-    .map(function(b){ return {start:Math.max(b.start,start), end:Math.min(b.end,end), instructorId:blockInstructorOn(b, date)}; })
+    .map(function(b){ return {start:Math.max(b.start,start), end:Math.min(b.end,end), instructorId:blockInstructorOn(b, date) || (blockOpenTbcOn(b, date)? TBC_STAFF : null)}; })
     .filter(function(s){ return s.instructorId && s.end>s.start; })
     .sort(function(a,b){ return a.start-b.start; });
   let cursor=start, gapMinutes=0;
@@ -2992,7 +3003,11 @@ function podCoverageDetail(podId, weekday, start, duration, date){
       }
     }
   }
-  return {gapMinutes:gapMinutes, ok:gapMinutes<=UNATTENDED_TOLERANCE_MIN, primaryInstructorId:primaryInstructorId, secondaryInstructorId:secondaryInstructorId, handoffAt:handoffAt};
+  // A staff-TBC shift covers the time but puts nobody on the session (see blockOpenTbcOn).
+  const openTbc = primaryInstructorId===TBC_STAFF || secondaryInstructorId===TBC_STAFF;
+  if(primaryInstructorId===TBC_STAFF){ primaryInstructorId=(secondaryInstructorId && secondaryInstructorId!==TBC_STAFF)? secondaryInstructorId : null; secondaryInstructorId=null; handoffAt=null; }
+  if(secondaryInstructorId===TBC_STAFF){ secondaryInstructorId=null; handoffAt=null; }
+  return {gapMinutes:gapMinutes, ok:gapMinutes<=UNATTENDED_TOLERANCE_MIN, primaryInstructorId:primaryInstructorId, secondaryInstructorId:secondaryInstructorId, handoffAt:handoffAt, openTbc:openTbc};
 }
 
 // Moves an already-booked/seated session to a different Pod — front desk can do this for any
@@ -3129,13 +3144,13 @@ function pickBestPod(weekday, dateKey, start, duration, year, preferredPodId){
     const pod=findPod(preferredPodId);
     if(!pod) return null;
     const cov=podCoverageDetail(pod.id, weekday, start, duration, date);
-    if(!cov.primaryInstructorId || !cov.ok) return null; // no instructor nearby, or more than the tolerated unattended gap
+    if(!(cov.primaryInstructorId || cov.openTbc) || !cov.ok) return null; // no instructor nearby, or more than the tolerated unattended gap
     if(podCapacityBlocked(pod.id, dateKey, {start, duration})) return null;
     return pod.id;
   }
   const staffed=podsInFillOrder().filter(function(p){
     const cov=podCoverageDetail(p.id, weekday, start, duration, date);
-    return cov.primaryInstructorId && cov.ok; // no instructor nearby, or more than the tolerated unattended gap
+    return (cov.primaryInstructorId || cov.openTbc) && cov.ok; // no instructor nearby (staff-TBC shifts count, Dec 2026), or more than the tolerated unattended gap
   });
   const order=podsRankedForYear(staffed, year); // younger → lower Pods, older → higher (Dec 2026)
   for(let i=0;i<order.length;i++){
@@ -4876,7 +4891,7 @@ function confirmBooking(){
   // too: a future-dated booking is still hard-capped at capacity, no override; a same-day booking can
   // go over, since front desk is looking at the real room, not a projection.
   const cov=podCoverageDetail(pod.id, weekday, f.start, f.duration, date);
-  const totallyUnassigned = !cov.primaryInstructorId;
+  const totallyUnassigned = !cov.primaryInstructorId && !cov.openTbc;
   const needsOverride = !cov.ok;
 
   if(needsOverride && !f.overrideOk) return; // needs explicit override checkbox
@@ -6523,6 +6538,17 @@ function removePodShiftBlock(podId, weekday, blockId){
 // resolvePodCoverage, the overlap check just below, etc.) needs no changes at all and keeps working
 // exactly as before — nothing about when a session can actually be booked or who's counted as
 // "covering" a window changes.
+// Tick a shift "open for bookings — staff to be confirmed" (Dec 2026, see blockOpenTbcOn).
+function setPodBlockOpenTbc(podId, weekday, blockId, on){
+  const block=podBlocksForDay(podId, weekday).find(function(b){ return b.id===blockId; });
+  if(!block) return;
+  block.openTbc=!!on;
+  dbWrite('setting a shift open for bookings', function(){ return supabaseClient.from('pod_shift_blocks').update({open_tbc:!!on}).eq('id', blockId); });
+  clearRatioCache();
+  regenerateAllRecurring();
+  toast(on? findPod(podId).name+'\'s '+weekday+' shift is open for bookings — staff to be confirmed.' : findPod(podId).name+'\'s '+weekday+' shift is no longer open without staff.');
+  render();
+}
 function setPodBlockTime(podId, weekday, blockId, field, value){
   const blocks=podBlocksForDay(podId, weekday);
   const block=blocks.find(function(b){ return b.id===blockId; });
@@ -6634,6 +6660,15 @@ function saveAssignmentChange(podId, weekday, blockId){
     }); });
   delete f.drafts[blockId];
   regenerateAllRecurring();
+  // Kids already sitting in this Pod from that date (e.g. booked while it was staff TBC) get the new
+  // instructor on their sessions (Dec 2026).
+  const seenDates={};
+  sessions.forEach(function(s){
+    if(s.podId!==podId || s.status==='cancelled' || s.online) return;
+    const dk=toKey(s.date); if(dk<toKey(effDate) || seenDates[dk]) return;
+    if(WEEKDAY_KEYS[(s.date.getDay()+6)%7]!==weekday) return;
+    seenDates[dk]=1; reassignSessionsForCoverageChange(podId, weekday, dk);
+  });
   // One-off covers they're already doing elsewhere at this time on an upcoming date (Oct 2026) — the
   // clash check above only looks at regular shifts, so say so rather than double-book them silently.
   const coverClashes=[];
@@ -6747,9 +6782,14 @@ function ratioDay(dateKey, includeHeld, actualStaff){
   const weekdayKey=WEEKDAY_KEYS[(date.getDay()+6)%7];
   pods.forEach(function(pod){
     const shifts = includeHeld
-      ? podBlocksForDay(pod.id, weekdayKey).map(function(b){ return {start:b.start, end:b.end, instructorId:blockInstructorOngoing(b, date)}; })
+      ? podBlocksForDay(pod.id, weekdayKey).map(function(b){ return {start:b.start, end:b.end, instructorId:blockInstructorOngoing(b, date), openTbc:blockOpenTbcOn(b, date)}; })
       : podShiftsOn(pod.id, date);
     shifts.forEach(function(sh){
+      if(!sh.instructorId && sh.openTbc){ // staff TBC (Dec 2026): bookable places, nobody on yet
+        const key='tbc:'+pod.id+':'+sh.start;
+        for(let i=ratioIdx(sh.start); i<ratioIdx(sh.end) && i<n; i++) onShift[i][key]=true;
+        return;
+      }
       if(!sh.instructorId) return;
       if(actualStaff && !includeHeld){ const span=instructorActualSpan(sh, date); if(!span) return; sh={start:span.start, end:span.end, instructorId:sh.instructorId}; }
       for(let i=ratioIdx(sh.start); i<ratioIdx(sh.end) && i<n; i++) onShift[i][sh.instructorId]=true;
@@ -6758,6 +6798,7 @@ function ratioDay(dateKey, includeHeld, actualStaff){
   const staffN=new Array(n).fill(0); // how many instructors are on at each moment (under-ratio alerts)
   for(let i=0;i<n;i++){
     Object.keys(onShift[i]).forEach(function(id){
+      if(id.indexOf('tbc:')===0){ capIn[i]+=locationRatio(); return; } // in-person places only; not counted as staff
       const cap=combinedCapFor(id);
       capIn[i]+=Math.min(locationRatio(), cap); // 8 per instructor, or the room's own ratio (ESMS 1:6)
       capOn[i]+=Math.max(0, cap-CAPACITY);
@@ -6881,7 +6922,7 @@ function openSeatsAt(dateKey, weekday, blockStart, year, blockLen){
   const date=new Date(dateKey);
   pods.forEach(function(pod){
     const cov=podCoverageBoundary(pod.id, weekday, blockStart, blockLen, date);
-    if(cov.instructorId && cov.boundary>blockStart) staffed++;
+    if((cov.instructorId || cov.openTbc) && cov.boundary>blockStart) staffed++;
   });
   // Seats now come from the centre-wide ratio (Oct 2026, see ratioDay above), not Pod by Pod.
   return {seats:ratioSeatsOpen(dateKey, blockStart, blockLen, false, true), staffed}; // held spots count here
@@ -8588,7 +8629,7 @@ function podCoverageSummary(podId, weekday, date){
   return sorted.map(function(b, i){
     const instrId=blockInstructorOn(b, date);
     const sep = i===0? '' : (sorted[i].start<sorted[i-1].end? ' + ' : ' → ');
-    return sep+(instrId? findInstructor(instrId).name : 'Unassigned')+' '+blockRangeLabel(b);
+    return sep+(instrId? findInstructor(instrId).name : (blockOpenTbcOn(b, date)? 'Staff TBC' : 'Unassigned'))+' '+blockRangeLabel(b);
   }).join('');
 }
 
@@ -8630,7 +8671,7 @@ function renderCoverageGrid(weekDates){
       // the change to reflect on the ongoing scheduling") — opens a one-off, single-date-only editor
       // (openDayOverrideForm/renderDayOverrideModal) regardless of whether this cell currently shows
       // the normal weekly pattern, an existing one-off, or "Unassigned" with no shift here at all.
-      html+='<td style="cursor:pointer'+(gap?';color:var(--danger)':'')+'" onclick="openDayOverrideForm(\''+pod.id+'\',\''+dk+'\')" title="Click to change '+pod.name+' for '+d.toLocaleDateString('en-AU',{month:'short',day:'numeric'})+' only — won\'t touch the regular '+wd+' schedule">'+summary+'</td>';
+      html+='<td style="cursor:pointer'+(gap?';color:var(--danger)':(summary.indexOf('Staff TBC')>=0?';color:var(--warning)':''))+'" onclick="openDayOverrideForm(\''+pod.id+'\',\''+dk+'\')" title="Click to change '+pod.name+' for '+d.toLocaleDateString('en-AU',{month:'short',day:'numeric'})+' only — won\'t touch the regular '+wd+' schedule">'+summary+'</td>';
     });
     html+='</tr>';
   });
@@ -8668,10 +8709,10 @@ function renderRosteredShiftsGrid(){
       if(blocks.length===0) summary='Unassigned';
       else summary=blocks.map(function(b){
         const instrId=blockInstructorOngoing(b, occurrence);
-        return (instrId? findInstructor(instrId).name : 'Unassigned')+' '+blockRangeLabel(b);
+        return (instrId? findInstructor(instrId).name : (blockOpenTbcOn(b, occurrence)? 'Staff TBC' : 'Unassigned'))+' '+blockRangeLabel(b);
       }).join(' → ');
       const gap=summary==='Unassigned' || summary.indexOf('Unassigned')>=0;
-      html+='<td style="cursor:pointer'+(gap?';color:var(--danger)':'')+'" onclick="openPodAssignForm(\''+pod.id+'\',\''+wd+'\')" title="Change '+pod.name+'\'s regular '+wd+' shift — an ongoing change, from whichever date you choose">'+summary+'</td>';
+      html+='<td style="cursor:pointer'+(gap?';color:var(--danger)':(summary.indexOf('Staff TBC')>=0?';color:var(--warning)':''))+'" onclick="openPodAssignForm(\''+pod.id+'\',\''+wd+'\')" title="Change '+pod.name+'\'s regular '+wd+' shift — an ongoing change, from whichever date you choose">'+summary+'</td>';
     });
     html+='</tr>';
   });
@@ -10445,7 +10486,8 @@ function renderPodAssignModal(){
       +'</select></div>'
       +'<button class="btn sm ghost" onclick="removePodShiftBlock(\''+f.podId+'\',\''+f.weekday+'\',\''+b.id+'\')">Remove shift</button>'
     +'</div>';
-    html+='<div class="small" style="margin-bottom:8px">Currently: <b>'+(currentId? findInstructor(currentId).name : 'Unassigned')+'</b>'
+    html+='<label class="small" style="display:flex;align-items:center;gap:6px;cursor:pointer;margin-bottom:8px"><input type="checkbox" style="width:auto;margin:0" '+(b.openTbc?'checked':'')+' onchange="setPodBlockOpenTbc(\''+f.podId+'\',\''+f.weekday+'\',\''+b.id+'\',this.checked)"/> Open for bookings before staff are set (staff TBC)</label>';
+    html+='<div class="small" style="margin-bottom:8px">Currently: <b>'+(currentId? findInstructor(currentId).name : (blockOpenTbcOn(b, now)? 'Staff TBC — open for bookings' : 'Unassigned'))+'</b>'
       +(gridShowsDifferentName? ' <span class="small muted">— the grid above already shows <b>'+(ongoingAtNextOccurrence? findInstructor(ongoingAtNextOccurrence).name : 'Unassigned')+'</b> because that\'s who\'s rostered on by '+fmtShort(nextOccurrence)+', this '+f.weekday+'\'s next actual date; today\'s still covered by whoever\'s shown here until then</span>' : '')
       +'</div>';
     if(upcoming.length>0){
@@ -11074,7 +11116,7 @@ function renderBookingModal(){
   let cov=null, instr1=null, suited1=true, totallyUnassigned=false, instr2=null, suited2=true;
   if(student && f.start!=null && pod){
     cov=podCoverageDetail(pod.id, weekday, f.start, f.duration, date);
-    totallyUnassigned = !cov.primaryInstructorId;
+    totallyUnassigned = !cov.primaryInstructorId && !cov.openTbc;
     instr1 = cov.primaryInstructorId? findInstructor(cov.primaryInstructorId) : null;
     suited1 = instr1? instructorSuitedFor(instr1, student.year) : true;
     instr2 = cov.secondaryInstructorId? findInstructor(cov.secondaryInstructorId) : null;
@@ -15117,7 +15159,7 @@ function fetchInstructorsGroup(){
 function fetchPodsGroup(){
   return Promise.all([
     fetchTablePaginated('pods','id,name,capacity,location'),
-    fetchTablePaginated('pod_shift_blocks','id,pod_id,weekday,start_min,end_min,closes_late'),
+    fetchTablePaginated('pod_shift_blocks','id,pod_id,weekday,start_min,end_min,closes_late,open_tbc'),
     fetchTablePaginated('pod_shift_assignments','block_id,instructor_id,effective_from'),
     fetchTablePaginated('pod_shift_one_off_coverage','block_id,the_date,instructor_id'),
   ]).then(function(t){
@@ -15135,7 +15177,7 @@ function fetchPodsGroup(){
       const oneOffCoverage=coverRows.filter(function(c){ return c.block_id===b.id; }).map(function(c){
         return {date:new Date(c.the_date), instructorId:c.instructor_id};
       });
-      const block={id:b.id, start:b.start_min, end:b.end_min, closesLate:!!b.closes_late, assignments, oneOffCoverage};
+      const block={id:b.id, start:b.start_min, end:b.end_min, closesLate:!!b.closes_late, openTbc:!!b.open_tbc, assignments, oneOffCoverage};
       if(!podSchedule[b.pod_id]) podSchedule[b.pod_id]={};
       if(!podSchedule[b.pod_id][b.weekday]) podSchedule[b.pod_id][b.weekday]=[];
       podSchedule[b.pod_id][b.weekday].push(block);
