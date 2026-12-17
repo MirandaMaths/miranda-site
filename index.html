@@ -11241,7 +11241,7 @@ function renderInstructorsPanel(){
     // instructors when assigning a shift, so the two normally line up (Sept 2026).
     const pattern=instructorCurrentWeeklyPattern(instr.id);
     const days=WEEKDAY_KEYS.filter(function(d){ return pattern[d]; });
-    const availSummary = days.length? days.map(function(d){ return d+' '+minToLabel(pattern[d].start)+'–'+minToLabel(pattern[d].end); }).join(', ') : 'None on file';
+    const availSummary = days.length? days.map(function(d){ return '<div style="white-space:nowrap">'+d+' '+minToLabel(pattern[d].start)+'–'+minToLabel(pattern[d].end)+'</div>'; }).join('') : 'None on file'; // one day per line (Dec 2026)
     const shifts=instructorRosteredShifts(instr.id).filter(function(a){ return !a.upcoming; });
     const shiftSummary = shifts.length
       ? shifts.sort(function(a,b){ return WEEKDAY_KEYS.indexOf(a.day)-WEEKDAY_KEYS.indexOf(b.day) || a.start-b.start; })
