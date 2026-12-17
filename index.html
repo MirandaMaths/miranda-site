@@ -3844,6 +3844,34 @@ function resetRegularDaysForNewYear(){
   toast(todo.length+' student'+(todo.length===1?'':'s')+' cleared from '+fmtShort(kDate)+' — they\'ll show as "To choose" until their '+newYearLabel()+' days are picked.', 7000);
   render();
 }
+// "Copy 2026 days" (Dec 2026, per Allie: "a button to transfer 2026 schedules to 2027 per child. It
+// will only be active until the 27th of January, and then it will disappear"). Puts this year's
+// regular days and times in as the child's new-year days, from the first day back. Only shown before
+// that date, and only when this year's days aren't already what's set for the new year.
+function thisYearLabel(){ const n=newYearLabel(); return n? String(Number(n)-1) : String(simNow().getFullYear()); }
+function sameRecurring(a, b){
+  const key=function(list){ return (list||[]).map(function(r){ return r.weekday+'@'+r.start; }).sort().join(','); };
+  return key(a)===key(b);
+}
+function canCopyThisYearDays(student){
+  const k=newYearStartKey(); if(!k || toKey(simNow())>=k) return false;
+  if(newYearDaysStatus(student)==='none') return false;
+  const cur=student.recurring||[]; if(!cur.length) return false;
+  const p=newYearPlan(student);
+  return !(p && sameRecurring(p.recurring, cur));
+}
+function copyThisYearDaysToNewYear(studentId){
+  const student=findStudent(studentId), k=newYearStartKey();
+  if(!student || !canCopyThisYearDays(student)) return;
+  const recurring=(student.recurring||[]).map(function(r){ return {weekday:r.weekday, start:r.start}; });
+  const full=recurring.filter(function(r){ return !newYearSlotOpen(r.weekday, r.start, student.duration, student.id); });
+  if(full.length){
+    toast('Can\'t copy '+student.name+'\'s days — '+full.map(function(r){ return r.weekday+' '+minToLabel(r.start); }).join(', ')+' has no room from '+fmtShort(new Date(k))+'. Add a shift in '+newYearLabel()+' rostered shifts, or use Change to pick another time.', 8000);
+    return;
+  }
+  applyTimeChange(student, new Date(k), recurring, 'Same days as '+thisYearLabel(), true);
+  toast(student.name+'\'s '+newYearLabel()+' days are set: '+recurringSummary({recurring:recurring})+', from '+fmtShort(new Date(k))+'.', 6000);
+}
 function renderNewYearDaysPanel(){
   const k=newYearStartKey();
   let html=sectionOpen('newYearDays', (newYearLabel()||'New year')+' regular days');
@@ -3869,7 +3897,8 @@ function renderNewYearDaysPanel(){
       const p=newYearPlan(r.s);
       return '<tr><td><b>'+r.s.name+'</b></td><td class="small">'+recurringSummary(r.s)+'</td>'
         +'<td class="small">'+(r.st==='needs'? '<span class="badge soon">To choose</span> <span class="muted">'+p.sessionsPerWeek+'x/week</span>' : recurringSummary(p))+'</td>'
-        +'<td><button class="btn sm" onclick="openNewYearDaysForm(\''+r.s.id+'\')">'+(r.st==='needs'?'Set days':'Change')+'</button></td></tr>';
+        +'<td style="white-space:nowrap">'+(canCopyThisYearDays(r.s)? '<button class="btn sm primary" onclick="copyThisYearDaysToNewYear(\''+r.s.id+'\')" title="Keep the same days and times from '+fmtShort(new Date(k))+'">Copy '+thisYearLabel()+' days</button> ' : '')
+        +'<button class="btn sm" onclick="openNewYearDaysForm(\''+r.s.id+'\')">'+(r.st==='needs'?'Set days':'Change')+'</button></td></tr>';
     }).join('')+'</table></div>';
   return html+'</div>';
 }
