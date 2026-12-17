@@ -1042,6 +1042,16 @@ function podShiftsOn(podId, date){
     return {start:b.start, end:b.end, closesLate:!!b.closesLate, instructorId:blockInstructorOn(b, date), oneOff:false, swap:swap, openTbc:blockOpenTbcOn(b, date)};
   });
 }
+// The same, but on a summer day it's the summer shift (Summer tab) instead of the regular 3pm one —
+// for the Today tab's "Who's here right now" board (Dec 2026, per Allie on the first summer day: "why
+// is it showing me afternoon times?"). Matches the Schedule grid, which already shows summer shifts.
+function podShiftsShownOn(podId, date){
+  const tb=termBreakOn(date);
+  if(!tb) return podShiftsOn(podId, date);
+  if(isClosedDate(date)) return [];
+  const sh=termBreakShiftOn(tb, podId, date);
+  return sh? [{start:sh.start, end:sh.end, closesLate:false, instructorId:sh.instructorId, oneOff:false, summer:true}] : [];
+}
 
 // Shift coverage requests — an instructor flagging they can't work one specific dated occurrence
 // of their own shift (not an ongoing change, see 5.3/5.2 for that). Front desk sees it flagged and
@@ -9080,7 +9090,7 @@ function liveOccupancyGroups(dayKey){
     if(list && list.length){ groups.push({label:pod.name, podId:pod.id, entries:sortEntries(list)}); }
     // podShiftsOn (Oct 2026): a Pod staffed only by a one-off day override shows up too, and one
     // whose day override marks it Unassigned doesn't.
-    else if(live && podShiftsOn(pod.id, new Date(dayKey)).some(function(s){ return !s.oneOff || s.instructorId; })){ groups.push({label:pod.name, podId:pod.id, entries:[]}); }
+    else if(live && podShiftsShownOn(pod.id, new Date(dayKey)).some(function(s){ return !s.oneOff || s.instructorId; })){ groups.push({label:pod.name, podId:pod.id, entries:[]}); }
     // Nov 2026 (Allie: "when i move someone to a pod not previously displayed, they disappear"):
     // a Pod someone has been moved onto for today shows too, even with no kids and no shift today,
     // so the staff member moved there stays on the board.
@@ -9137,7 +9147,7 @@ function liveOccupancyGroups(dayKey){
 function podInstructorLabel(podId, dayKey){
   const date=new Date(dayKey);
   // podShiftsOn (Oct 2026) — includes a one-off day override from the Today tab's Schedule grid.
-  const blocks=podShiftsOn(podId, date);
+  const blocks=podShiftsShownOn(podId, date);
   // A floor move today (Oct 2026) — show who's actually minding the kids, with their own times.
   // Checked before the "no shift" exit (Nov 2026): a staff member moved for today onto a Pod that
   // has no shift of its own today still shows under that Pod's name.
@@ -9174,7 +9184,7 @@ function podInstructorLabel(podId, dayKey){
 // podInstructorLabel() shows — those on now, or everyone rostered there that day if no one is yet.
 function podOtherInstructorsLabel(podId, dayKey, mainId){
   if(!SECTION_MODE) return '';
-  const blocks=podShiftsOn(podId, new Date(dayKey));
+  const blocks=podShiftsShownOn(podId, new Date(dayKey));
   const nowMin=nowMinutesOfDay();
   const now=blocks.filter(function(b){ return nowMin>=b.start && nowMin<b.end; });
   const seen={}; seen[mainId]=true;
@@ -9192,7 +9202,7 @@ function podOtherInstructorsLabel(podId, dayKey, mainId){
 function instructorShiftEndOn(instructorId, date){
   let latest=null;
   pods.forEach(function(pod){
-    podShiftsOn(pod.id, date).forEach(function(b){ // day overrides included (Oct 2026)
+    podShiftsShownOn(pod.id, date).forEach(function(b){ // day overrides included (Oct 2026)
       if(b.instructorId!==instructorId) return;
       if(!latest || b.end>latest.end || (b.end===latest.end && b.closesLate)) latest={end:b.end, closesLate:!!b.closesLate, start:latest? latest.start : b.start};
       latest.start=Math.min(latest.start, b.start); // earliest start that day (for "who's here" from–until)
