@@ -4833,13 +4833,16 @@ function totalTopUpMinutesLeft(studentId){
 function topUpBlockedReason(sess, byParent, credit){
   const student=findStudent(sess.studentId);
   const name=student? student.name : 'They';
-  if(sess.status!=='scheduled') return 'Only an upcoming booked session can be extended.';
   const dk=toKey(sess.date), todayKey=toKey(simNow());
+  // Front desk can still add it on the day once the child is checked in, and on summer days (Dec 2026,
+  // per Allie: "even after cut off? but only from front desk"). Parents: booked, non-summer sessions only.
+  if(!(sess.status==='scheduled' || (!byParent && topUpOnTheDay(sess)))) return 'Only an upcoming booked session can be extended.';
+  if(byParent && sess.termBreak) return 'Summer sessions can\'t be extended here — please call the centre.';
   if(dk<todayKey) return 'That session has already happened.';
   if(sess.extraMin>0) return 'This session already has an extra 30 minutes.';
   if(credit? !creditUsableForTopUp(credit, sess.date) : !topUpCreditFor(sess.studentId, sess.date)) return credit && toKey(credit.expiryDate)<dk? 'That credit expires before this session.' : name+' doesn\'t have 30 minutes of make-up time available for that date.';
   const end=sess.start+sess.duration;
-  if(end+TOPUP_MIN>CENTER_CLOSE) return 'The centre closes before an extra 30 minutes would finish.';
+  if(end+TOPUP_MIN>sessCloseMin(sess)) return 'The centre closes before an extra 30 minutes would finish.';
   if(byParent && dk===todayKey && sameDayMakeUpCutoffPassed()) return 'Same-day changes close at 10:00am — please call the centre.';
   if(studentOverlapClash(sess.studentId, dk, end, TOPUP_MIN, sess.id)) return 'It would run into another session '+name+' has that day.';
   // Centre-wide staff ratio for those extra 30 minutes (Oct 2026, see ratioDay) — front desk can
@@ -4847,8 +4850,19 @@ function topUpBlockedReason(sess, byParent, credit){
   if((byParent || dk!==todayKey) && !ratioHasRoom(dk, end, TOPUP_MIN, !!sess.online)) return 'The centre is full for those extra 30 minutes'+(byParent? ' — please call the centre.' : '.');
   return null;
 }
+// Checked in today and not yet checked out — front desk can still add or remove the 30 minutes.
+function topUpOnTheDay(sess){
+  return sess.status==='attended' && !sess.checkedOut && toKey(sess.date)===toKey(simNow());
+}
+// A checked-in child's exit time moves with the extra 30 minutes (Dec 2026).
+function shiftCheckedInExit(sess, delta){
+  if(!topUpOnTheDay(sess) || sess.actualEnd==null) return;
+  sess.actualEnd=Math.max(sess.actualStart||0, Math.min(sessCloseMin(sess), sess.actualEnd+delta));
+  dbWrite('moving the exit time for the extra 30 minutes', function(){ return supabaseClient.from('sessions').update({actual_end_min:sess.actualEnd}).eq('id', sess.id); });
+}
 function applyTopUpLocally(sess, credit){
   sess.duration+=TOPUP_MIN; sess.extraMin=TOPUP_MIN; sess.extraCreditId=credit.id;
+  shiftCheckedInExit(sess, TOPUP_MIN);
   credit.minutes=creditTotalMinutes(credit);
   credit.minutesUsed=(credit.minutesUsed||0)+TOPUP_MIN;
   if(creditMinutesLeft(credit)<=0) credit.status='redeemed';
@@ -4894,6 +4908,7 @@ function removeTopUp(sessionId){
       credit.minutesUsed=Math.max(0,(credit.minutesUsed||0)-sess.extraMin);
       if(credit.status==='redeemed' && !credit.redeemedSessionId) credit.status='available';
     }
+    shiftCheckedInExit(sess, -sess.extraMin);
     sess.duration-=sess.extraMin; sess.extraMin=0; sess.extraCreditId=null;
     toast('Extra 30 minutes removed — the time is back on '+student.name+'\'s make-up credit.');
     render();
@@ -9033,9 +9048,10 @@ function sessionRowHtml(sess, weekday, dayKey, now){
     actions+='<button class="btn sm ghost" onclick="undoCheckIn(\''+sess.id+'\')">Undo check-in</button>';
   }
   // +30 min make-up top-up (Oct 2026) — front desk can add or take off the extra 30 minutes here.
-  if(sess.status==='scheduled'){
+  // Also once checked in, on the day, and on summer days (Dec 2026).
+  if(sess.status==='scheduled' || topUpOnTheDay(sess)){
     if(sess.extraMin) actions+='<button class="btn sm ghost" onclick="removeTopUp(\''+sess.id+'\')" title="Take the extra 30 minutes off and return them to the make-up credit">− 30 min</button>';
-    else if(!sess.termBreak && topUpCreditFor(sess.studentId, sess.date)) actions+='<button class="btn sm ghost" onclick="addTopUp(\''+sess.id+'\')" title="Add 30 minutes to the end, using the student\'s make-up time">+30 min</button>';
+    else if(topUpCreditFor(sess.studentId, sess.date)) actions+='<button class="btn sm ghost" onclick="addTopUp(\''+sess.id+'\')" title="Add 30 minutes to the end, using the student\'s make-up time">+30 min</button>';
   }
   html+='<td>'+actions+'</td></tr>';
   return html;
@@ -12669,7 +12685,7 @@ function renderTopUpPickerModal(){
   if(!c) return '';
   const student=findStudent(c.studentId);
   const todayKey=toKey(simNow()), expKey=toKey(c.expiryDate);
-  const upcoming=sessions.filter(function(s){ return s.studentId===c.studentId && s.status==='scheduled' && !s.termBreak && toKey(s.date)>=todayKey && toKey(s.date)<=expKey; })
+  const upcoming=sessions.filter(function(s){ return s.studentId===c.studentId && (s.status==='scheduled' || topUpOnTheDay(s)) && toKey(s.date)>=todayKey && toKey(s.date)<=expKey; }) // summer + checked-in today too (Dec 2026)
     .sort(function(a,b){ return (a.date-b.date) || (a.start-b.start); }).slice(0,20);
   let html='<div class="overlay" onclick="if(event.target===this) closeTopUpPicker()"><div class="modal">';
   html+='<h3>+30 min for '+student.name+'</h3>';
