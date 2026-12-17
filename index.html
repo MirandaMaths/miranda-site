@@ -6646,6 +6646,7 @@ function saveAssignmentChange(podId, weekday, blockId){
   if(!draft || !draft.instructorId){ f.error='Choose an instructor.'; render(); return; }
   if(!draft.effectiveFrom){ f.error='Choose an effective date.'; render(); return; }
   const effDate=new Date(draft.effectiveFrom);
+  if(draft.instructorId===TBC_STAFF){ saveShiftAsTbcFrom(podId, weekday, block, draft.effectiveFrom); return; }
   const qualifying=qualifyingInstructorsForBlock(weekday, block, effDate);
   if(!qualifying.some(function(i){ return i.id===draft.instructorId; })){
     f.error=findInstructor(draft.instructorId).name+' isn\'t available for this shift on that date — pick from the list, or adjust their availability first.';
@@ -6738,6 +6739,37 @@ function saveAssignmentChange(podId, weekday, blockId){
   }
   toast(findInstructor(draft.instructorId).name+' assigned to '+findPod(podId).name+'’s '+weekday+' '+blockRangeLabel(block)+' shift, starting '+fmtShort(effDate)+'.'
     +(coverClashes.length? ' Heads up: they\'re already covering another Pod at that time on '+coverClashes.join(', ')+' — sort out who covers this shift on '+(coverClashes.length===1?'that day':'those days')+'.' : ''), coverClashes.length? 12000 : undefined);
+  render();
+}
+// "Staff TBC" from a date (Dec 2026, per Allie: "i cant add the staff TBC" — every Pod with a shift
+// already had someone on it, so there was no way to say "nobody from 27 Jan, open it for bookings").
+// Saves a no-instructor assignment from that date and ticks the shift open for bookings; whoever is on
+// it before then stays on.
+function saveShiftAsTbcFrom(podId, weekday, block, effKey){
+  const f=state.podAssignForm;
+  f.error='';
+  block.assignments=block.assignments.filter(function(a){ return toKey(a.effectiveFrom)!==effKey; });
+  block.assignments.push({instructorId:null, effectiveFrom:new Date(effKey)});
+  dbWrite('setting a shift to staff TBC', function(){ return supabaseClient.from('pod_shift_assignments').delete()
+    .eq('block_id', block.id).eq('effective_from', effKey).then(function(r){
+      if(r.error) return r;
+      return supabaseClient.from('pod_shift_assignments').insert({ block_id:block.id, instructor_id:null, effective_from:effKey });
+    }); });
+  if(!block.openTbc){
+    block.openTbc=true;
+    dbWrite('setting a shift open for bookings', function(){ return supabaseClient.from('pod_shift_blocks').update({open_tbc:true}).eq('id', block.id); });
+  }
+  delete f.drafts[block.id];
+  clearRatioCache();
+  regenerateAllRecurring();
+  const seenDates={};
+  sessions.forEach(function(s){
+    if(s.podId!==podId || s.status==='cancelled' || s.online) return;
+    const dk=toKey(s.date); if(dk<effKey || seenDates[dk]) return;
+    if(WEEKDAY_KEYS[(s.date.getDay()+6)%7]!==weekday) return;
+    seenDates[dk]=1; reassignSessionsForCoverageChange(podId, weekday, dk);
+  });
+  toast(findPod(podId).name+'’s '+weekday+' '+blockRangeLabel(block)+' shift is Staff TBC from '+fmtShort(new Date(effKey))+' — open for bookings, nobody rostered yet.', 7000);
   render();
 }
 function removeAssignment(podId, weekday, blockId, effectiveFromKey){
@@ -10510,7 +10542,7 @@ function renderPodAssignModal(){
   const blocks=podBlocksForDay(f.podId, f.weekday);
   let html='<div class="overlay" onclick="if(event.target===this) closePodAssignForm()"><div class="modal">';
   html+='<h3>Assign '+pod.name+' — '+f.weekday+(f.fromKey? ' ('+new Date(f.fromKey).getFullYear()+')' : '')+'</h3>';
-  if(f.fromKey) html+='<div class="banner info">Showing this Pod as of '+fmtLong(now)+'. Changes here start from '+fmtShort(new Date(f.fromKey))+'. New shifts start ticked "staff TBC" so parents can book in before you choose staff. Shift times and the TBC tick are the same all year.</div>';
+  if(f.fromKey) html+='<div class="banner info">Showing this Pod as of '+fmtLong(now)+'. Changes here start from '+fmtShort(new Date(f.fromKey))+'.<br>To open a shift for bookings with nobody on it yet: in <b>Assign</b> choose <b>Staff TBC</b>, then Save. For a Pod that\'s closed this day, click <b>+ Add shift</b> (it starts as Staff TBC) and set its times. Shift times are the same all year.</div>';
   html+= SECTION_MODE
     ? '<p>Who runs this Section on '+f.weekday+'s, and when. Add another shift for a <b>second instructor</b> (it starts with the same hours — change them if they work different times), or to hand the Section to someone else later in the day. An instructor can also be on another Section at the same time. You can line up a replacement for a shift from a future date without disturbing who\'s covering it until then.</p>'
     : '<p>Who runs this Pod on '+f.weekday+'s, and when. Add another shift to hand the Pod off to a different instructor partway through the day — or line up a replacement for an existing shift starting from a future date, without disturbing who\'s covering it until then.</p>';
@@ -10550,15 +10582,19 @@ function renderPodAssignModal(){
       +'</div>';
     if(upcoming.length>0){
       html+='<div class="small muted" style="margin-bottom:8px">Scheduled changes: '+upcoming.map(function(a){
-        return findInstructor(a.instructorId).name+' from '+fmtShort(a.effectiveFrom)+' <a href="#" onclick="removeAssignment(\''+f.podId+'\',\''+f.weekday+'\',\''+b.id+'\',\''+toKey(a.effectiveFrom)+'\');return false;" style="color:var(--danger)">✕</a>';
+        return (a.instructorId? findInstructor(a.instructorId).name : 'Staff TBC')+' from '+fmtShort(a.effectiveFrom)+' <a href="#" onclick="removeAssignment(\''+f.podId+'\',\''+f.weekday+'\',\''+b.id+'\',\''+toKey(a.effectiveFrom)+'\');return false;" style="color:var(--danger)">✕</a>';
       }).join(', ')+'</div>';
     }
     html+='<div class="row2" style="align-items:flex-end">';
-    if(qualifying.length===0){
+    // "Staff TBC" is always offered when someone is on it (Dec 2026), so a staffed shift can be opened
+    // without staff from a date, e.g. the first day of the new year.
+    const offerTbc=!!currentId || !!blockInstructorOngoing(b, effDate) || !!f.fromKey;
+    if(qualifying.length===0 && !offerTbc){
       html+='<div class="small muted">No instructor is currently available for this shift on that date — adjust availability first, or pick a different date.</div>';
     } else {
       html+='<div><label>Assign</label><select onchange="setAssignDraftField(\''+b.id+'\',\'instructorId\',this.value)">'
         +'<option value="">Choose…</option>'
+        +(offerTbc? '<option value="'+TBC_STAFF+'"'+(draft.instructorId===TBC_STAFF?' selected':'')+'>Staff TBC (nobody yet — open for bookings)</option>' : '')
         +qualifying.map(function(i){ return '<option value="'+i.id+'"'+(i.id===draft.instructorId?' selected':'')+'>'+i.name+'</option>'; }).join('')
       +'</select></div>'
       +'<div><label>From</label><input type="date" value="'+draft.effectiveFrom+'" onchange="setAssignDraftField(\''+b.id+'\',\'effectiveFrom\',this.value)"/></div>'
