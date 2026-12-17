@@ -13026,7 +13026,7 @@ function instructorPodIdsToday(instructorId){
   return pods.filter(function(p){
     const fl=floorAssignmentFor(p.id, todayKey);
     if(fl) return fl.instructorId===instructorId;
-    return podShiftsOn(p.id, today).some(function(s){ return s.instructorId===instructorId; });
+    return podShiftsShownOn(p.id, today).some(function(s){ return s.instructorId===instructorId; }); // summer shift on summer days (Dec 2026)
   }).map(function(p){ return p.id; });
 }
 // Includes both flavours of "checked in with me today": physically seated at one of my Pods, and
