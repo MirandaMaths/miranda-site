@@ -2697,7 +2697,7 @@ function instructorTimeSummary(studentId){
 // the same Pod doesn't need their own seat for that short overlap — they're folded into the
 // outgoing student's seat rather than counted as a second occupant. An overlap longer than this
 // still counts in full, exactly as before.
-var STUDENT_OVERLAP_TOLERANCE_MIN = 15;
+var STUDENT_OVERLAP_TOLERANCE_MIN = 0; // Dec 2026, per Allie: once a Pod has 8, nobody new sits there until an earlier one leaves (was 15)
 // Nudges each interval's effective start forward, past any short (<=tolerance) overlap with an
 // earlier-starting interval's end, before computing peak concurrency. Sorting by start first means
 // each interval is only ever nudged relative to intervals that were already "in the room" before
@@ -2744,7 +2744,7 @@ function peakConcurrencyOf(raw){
 // that: up to POD_CAPACITY_OVERFLOW_SEATS extra seats at once, but only for stretches no longer
 // than POD_CAPACITY_OVERFLOW_TOLERANCE_MIN. Going over by more seats than that, or staying over
 // by the tolerated seat count for longer than that, is still a real capacity violation.
-var POD_CAPACITY_OVERFLOW_SEATS = 1;
+var POD_CAPACITY_OVERFLOW_SEATS = 0; // Dec 2026: no extra seat at handover any more (was 1)
 var POD_CAPACITY_OVERFLOW_TOLERANCE_MIN = 15;
 function capacityOverflowViolation(raw, cap){
   if(raw.length===0) return false;
