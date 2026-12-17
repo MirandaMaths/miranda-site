@@ -10385,7 +10385,10 @@ function renderSummerAttendModal(){
   const skip=summerSkipReason(student, tb);
   const picks=studentTermBreakRecurringPicks(tb, student.id);
   const startKey=toKey(tb.startDate), endKey=toKey(tb.endDate), todayKey=toKey(simNow());
-  const upcoming=sessions.filter(function(s){ const dk=toKey(s.date); return s.studentId===student.id && s.termBreak && s.status==='scheduled' && dk>=startKey && dk<=endKey && dk>=todayKey; })
+  // Every summer session that counts toward the allowance — past, today (checked in or not) and still
+  // to come — not just the ones still ahead (Dec 2026, per Allie: Eli, booked and checked in today,
+  // didn't "come up on the list"). Same rule as studentTermBreakUsed().
+  const upcoming=sessions.filter(function(s){ const dk=toKey(s.date); return s.studentId===student.id && s.termBreak && (s.status!=='cancelled' || s.parentCancelled) && dk>=startKey && dk<=endKey; })
     .sort(function(a,b){ return toKey(a.date).localeCompare(toKey(b.date)) || a.start-b.start; });
   let html='<div class="overlay" onclick="if(event.target===this) closeSummerAttendForm()"><div class="modal">';
   html+='<h3>'+student.name+' — summer days</h3>';
@@ -10416,9 +10419,14 @@ function renderSummerAttendModal(){
   html+='<div class="section-label">Booked summer days</div>';
   html+=upcoming.length? '<div class="session-list">'+upcoming.map(function(s){
       const pod=findPod(s.podId);
-      return '<div class="session-row"><div class="session-main"><b>'+fmtShort(s.date)+' · '+rangeLabel(s.start,s.duration)+'</b><div class="small muted">'+(pod?pod.name:'—')+(s.recurring?' · weekly':' · single day')+'</div></div>'
-        +'<div style="display:flex;gap:6px"><button class="btn sm ghost" onclick="openTermBreakEditForm(\''+s.id+'\')">Edit time</button>' // Nov 2026
-        +'<button class="btn sm ghost" onclick="staffCancelTermBreakSession(\''+s.id+'\')">Cancel</button></div></div>';
+      const ahead = s.status==='scheduled' && toKey(s.date)>=todayKey;
+      const note = s.status==='attended'? (toKey(s.date)===todayKey? 'Checked in today' : 'Attended')
+        : s.status==='cancelled'? 'Cancelled by parent — still counts'
+        : s.status==='scheduled'? (toKey(s.date)<todayKey? 'Not checked in' : '')
+        : (s.status.charAt(0).toUpperCase()+s.status.slice(1));
+      return '<div class="session-row"><div class="session-main"><b>'+fmtShort(s.date)+' · '+rangeLabel(s.start,s.duration)+'</b><div class="small muted">'+(pod?pod.name:'—')+(s.recurring?' · weekly':' · single day')+(note? ' · '+note : '')+'</div></div>'
+        +(ahead? '<div style="display:flex;gap:6px"><button class="btn sm ghost" onclick="openTermBreakEditForm(\''+s.id+'\')">Edit time</button>' // Nov 2026
+        +'<button class="btn sm ghost" onclick="staffCancelTermBreakSession(\''+s.id+'\')">Cancel</button></div>' : '')+'</div>';
     }).join('')+'</div>' : '<div class="empty-note">Nothing booked.</div>';
   html+='<div style="display:flex;justify-content:flex-end;margin-top:14px"><button class="btn ghost" onclick="closeSummerAttendForm()">Done</button></div>';
   html+='</div></div>';
