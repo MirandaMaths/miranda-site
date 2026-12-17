@@ -1294,17 +1294,35 @@ function podsInFillOrder(){
   const isLast=function(p){ return last.indexOf(String(p.name||'').toLowerCase())>-1; };
   return pods.filter(function(p){ return !isLast(p); }).concat(pods.filter(isLast));
 }
-function termBreakPickBestPod(termBreak, weekday, dateKey, start, duration){
-  const order=podsInFillOrder();
+// Younger kids in the lower Pods, older kids in the higher ones (Dec 2026, per Allie: "assign the
+// younger ones to the lesser pods, older to higher pods"). Of the Pods running at that time, a child
+// aims for the one matching where their year sits among all current students' years (youngest →
+// first Pod, oldest → last), then the next nearest if that one's full. Pods the centre fills last
+// (fillLast) stay last. A Pod pinned for a child still wins over this.
+function podsRankedForYear(staffed, year){
+  const last=(CENTRE.fillLast||[]).map(function(n){ return String(n).toLowerCase(); });
+  const isLast=function(p){ return last.indexOf(String(p.name||'').toLowerCase())>-1; };
+  const main=staffed.filter(function(p){ return !isLast(p); }), tail=staffed.filter(isLast);
+  const y=Number(year);
+  if(year==null || year==='' || isNaN(y) || main.length<2) return main.concat(tail);
+  const ys=students.filter(function(s){ return !isStudentInactive(s) && s.year!=null && s.year!=='' && !isNaN(Number(s.year)); }).map(function(s){ return Number(s.year); });
+  if(!ys.length) return main.concat(tail);
+  const lo=Math.min.apply(null, ys), hi=Math.max.apply(null, ys);
+  const frac= hi>lo? (Math.min(Math.max(y,lo),hi)-lo)/(hi-lo) : 0;
+  const pref=Math.round(frac*(main.length-1));
+  return main.map(function(p,i){ return {p:p, i:i}; })
+    .sort(function(a,b){ return (Math.abs(a.i-pref)-Math.abs(b.i-pref)) || (a.i-b.i); })
+    .map(function(x){ return x.p; }).concat(tail);
+}
+function termBreakPickBestPod(termBreak, weekday, dateKey, start, duration, year){
+  // Whoever is on this summer shift that date (usual instructor, or one put on for the day; away and
+  // unassigned days left out) -- see termBreakShiftOn.
+  const staffed=podsInFillOrder().filter(function(p){ return !!termBreakShiftOn(termBreak, p.id, new Date(dateKey)); });
+  const order=podsRankedForYear(staffed, year);
   for(let i=0;i<order.length;i++){
     const podId=order[i].id;
-    // Whoever is on this summer shift that date (usual instructor, or one put on for the day; away and
-    // unassigned days left out) -- see termBreakShiftOn.
-    const sh=termBreakShiftOn(termBreak, podId, new Date(dateKey));
-    if(!sh) continue;
-    const instructorId=sh.instructorId;
     if(podCapacityBlocked(podId, dateKey, {start, duration})) continue;
-    return {podId:podId, instructorId:instructorId};
+    return {podId:podId, instructorId:termBreakShiftOn(termBreak, podId, new Date(dateKey)).instructorId};
   }
   return null;
 }
@@ -1601,7 +1619,7 @@ function confirmTermBreakBooking(){
   if(!weekday){ f.error='The centre is only open Mon–Fri during the break.'; render(); return; }
   if(isClosedDate(date)){ f.error='The centre is closed that day.'; render(); return; }
   const student=findStudent(f.studentId);
-  const pick=termBreakPickBestPod(tb, weekday, dateKey, f.start, f.duration);
+  const pick=termBreakPickBestPod(tb, weekday, dateKey, f.start, f.duration, student.year);
   if(!pick){ f.error='That time just filled up — pick another.'; render(); return; }
   const sess={id:newId()||('sess'+(nextSessionId++)), studentId:student.id, podId:pick.podId, online:false, instructorId:pick.instructorId, instructorId2:null, handoff:null, date:date, start:f.start, duration:f.duration, status:'scheduled', bookedBy:staff?'staff':'parent', creditId:null, recurring:false, termBreak:true};
   sessions.push(sess);
@@ -2003,7 +2021,7 @@ function confirmTermBreakRecurringBooking(){
     }
     else{
       const dateKey=toKey(d);
-      const pick=termBreakPickBestPod(tb, f.weekday, dateKey, f.start, f.duration);
+      const pick=termBreakPickBestPod(tb, f.weekday, dateKey, f.start, f.duration, student.year);
       if(!pick){ skippedNoRoom++; }
       else{
         const sess={id:newId()||('sess'+(nextSessionId++)), studentId:student.id, podId:pick.podId, online:false, instructorId:pick.instructorId, instructorId2:null, handoff:null, date:new Date(d), start:f.start, duration:f.duration, status:'scheduled', bookedBy:staff?'staff':'parent', creditId:null, recurring:true, termBreak:true};
@@ -3115,11 +3133,13 @@ function pickBestPod(weekday, dateKey, start, duration, year, preferredPodId){
     if(podCapacityBlocked(pod.id, dateKey, {start, duration})) return null;
     return pod.id;
   }
-  const order=podsInFillOrder();
+  const staffed=podsInFillOrder().filter(function(p){
+    const cov=podCoverageDetail(p.id, weekday, start, duration, date);
+    return cov.primaryInstructorId && cov.ok; // no instructor nearby, or more than the tolerated unattended gap
+  });
+  const order=podsRankedForYear(staffed, year); // younger → lower Pods, older → higher (Dec 2026)
   for(let i=0;i<order.length;i++){
     const podId=order[i].id;
-    const cov=podCoverageDetail(podId, weekday, start, duration, date);
-    if(!cov.primaryInstructorId || !cov.ok) continue; // no instructor nearby, or more than the tolerated unattended gap
     if(podCapacityBlocked(podId, dateKey, {start, duration})) continue;
     return podId;
   }
@@ -6109,7 +6129,7 @@ function openSlotsForCreditHere(credit, weekOff, excludeSessionId){
         termBreakPossibleStarts(tbDay, duration).forEach(function(start){
           if(studentOverlapClash(student.id, dateKey, start, duration, excludeSessionId||null)) return;
           if(excludeSessionId){ const cur=findSession(excludeSessionId); if(cur && toKey(cur.date)===dateKey && cur.start===start) return; }
-          const pick=termBreakPickBestPod(tbDay, weekday, dateKey, start, duration);
+          const pick=termBreakPickBestPod(tbDay, weekday, dateKey, start, duration, student.year);
           if(pick) opts.push({date, start, duration, podId:pick.podId, online:false, instructorId:pick.instructorId});
         });
         continue;
@@ -6151,7 +6171,7 @@ function bookSlot(creditId, dateKey, start, duration, podId, instructorId, onlin
     const wd=WEEKDAY_KEYS[(new Date(dateKey).getDay()+6)%7];
     online=false;
     if(!podId || podCapacityBlocked(podId, dateKey, {start:Number(start), duration:Number(duration)})){ // the Section offered filled up: try another
-      const pick=termBreakPickBestPod(tbDay, wd, dateKey, Number(start), Number(duration));
+      const pick=termBreakPickBestPod(tbDay, wd, dateKey, Number(start), Number(duration), student.year);
       if(!pick){ toast("That time just filled up — refresh and pick another time."); return; }
       podId=pick.podId; instructorId=pick.instructorId;
     }
@@ -14136,7 +14156,7 @@ function confirmTermBreakPlan(){
   keys.forEach(function(dk){
     const date=new Date(dk), wd=WEEKDAY_KEYS[(date.getDay()+6)%7], st=f.picks[dk];
     if(!summerChangeOpen(dk) || isClosedDate(date)){ missed.push(dk); return; }
-    const pick=termBreakPickBestPod(tb, wd, dk, st, f.duration);
+    const pick=termBreakPickBestPod(tb, wd, dk, st, f.duration, student.year);
     if(!pick){ missed.push(dk); return; }
     const sess={id:newId()||('sess'+(nextSessionId++)), studentId:student.id, podId:pick.podId, online:false, instructorId:pick.instructorId, instructorId2:null, handoff:null, date:date, start:st, duration:f.duration, status:'scheduled', bookedBy:staff?'staff':'parent', creditId:null, recurring:false, termBreak:true};
     sessions.push(sess);
@@ -14252,7 +14272,7 @@ function confirmTermBreakEdit(){
   const moved=[], full=[];
   targets.forEach(function(s){
     const dk=toKey(s.date), wd=WEEKDAY_KEYS[(s.date.getDay()+6)%7];
-    const pick=withoutSession(s, function(){ return termBreakPickBestPod(tb, wd, dk, f.start, s.duration); });
+    const pick=withoutSession(s, function(){ return termBreakPickBestPod(tb, wd, dk, f.start, s.duration, (findStudent(s.studentId)||{}).year); });
     if(!pick){ full.push(dk); return; }
     s.start=f.start; s.podId=pick.podId; s.instructorId=pick.instructorId;
     if(f.scope!=='weekly') s.recurring=false; // a one-day change is a one-off now
