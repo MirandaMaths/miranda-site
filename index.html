@@ -11245,7 +11245,7 @@ function renderInstructorsPanel(){
     const shifts=instructorRosteredShifts(instr.id).filter(function(a){ return !a.upcoming; });
     const shiftSummary = shifts.length
       ? shifts.sort(function(a,b){ return WEEKDAY_KEYS.indexOf(a.day)-WEEKDAY_KEYS.indexOf(b.day) || a.start-b.start; })
-          .map(function(a){ return a.day+' '+minToLabel(a.start)+'–'+minToLabel(a.end)+' ('+findPod(a.podId).name+')'; }).join(', ')
+          .map(function(a){ return '<div style="white-space:nowrap">'+a.day+' '+minToLabel(a.start)+'–'+minToLabel(a.end)+' ('+findPod(a.podId).name+')</div>'; }).join('')
       : 'Not rostered';
     const inactive = instr.active===false;
     const loginCell = loginStatusCellHtml(instr.authUserId,
