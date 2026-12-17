@@ -2556,18 +2556,33 @@ var CHECKIN_TIME_OPTIONS=EXIT_TIME_OPTIONS;
 // picker (EXIT_TIME_OPTIONS stops at close), so the dropdown showed a non-existent 7:05 and then
 // snapped to its first option, 3pm. uncappedExitTime() keeps the raw figure for the check-in note.
 function uncappedExitTime(sess, offset){ return sess.start+offset+sess.duration; }
+// Opening hours on a date (Dec 2026, per Allie: "I need to be able to check in and out the students at
+// their morning times"): summer days use the summer hours, every other day 3pm–7pm. The check-in and
+// check-out time lists, the closing-time cap and the automatic check-out at close all follow this.
+function dayHoursOn(dateKey){
+  const tb=termBreakOn(new Date(dateKey));
+  return (tb && tb.morningStart!=null && tb.morningEnd!=null)? {open:tb.morningStart, close:tb.morningEnd} : {open:CENTER_OPEN, close:CENTER_CLOSE};
+}
+function exitTimeOptionsOn(dateKey){
+  const h=dayHoursOn(dateKey);
+  if(h.open===CENTER_OPEN && h.close===CENTER_CLOSE) return EXIT_TIME_OPTIONS;
+  const arr=[]; for(let t=h.open;t<=h.close;t+=EXIT_STEP) arr.push(t);
+  return arr;
+}
+function sessCloseMin(sess){ return dayHoursOn(toKey(sess.date)).close; }
 // Exit-time <option>s. Per Allie, a finish time past closing only ever shows as 7pm ("if a child is
 // scheduled to finish after 7, it should still only ever say 7pm") — so a saved value after close
 // selects 7pm; any other off-step value is still listed and selected, rather than the browser
 // silently showing the first option (3pm) as if that were the saved time.
-function exitOptionsHtml(selected){
-  if(selected!=null && selected>CENTER_CLOSE) selected=CENTER_CLOSE;
-  const opts=EXIT_TIME_OPTIONS.slice();
+function exitOptionsHtml(selected, dateKey){
+  const close=dateKey? dayHoursOn(dateKey).close : CENTER_CLOSE;
+  if(selected!=null && selected>close) selected=close;
+  const opts=(dateKey? exitTimeOptionsOn(dateKey) : EXIT_TIME_OPTIONS).slice();
   if(selected!=null && opts.indexOf(selected)===-1){ opts.push(selected); opts.sort(function(a,b){ return a-b; }); }
   return opts.map(function(t){ return '<option value="'+t+'"'+(t===selected?' selected':'')+'>'+minToLabel(t)+'</option>'; }).join('');
 }
 function autoExitTime(sess, offset){
-  return Math.min(CENTER_CLOSE, uncappedExitTime(sess, offset));
+  return Math.min(sessCloseMin(sess), uncappedExitTime(sess, offset));
 }
 
 // Picks whichever value in a preset list (e.g. CHECKIN_TIME_OPTIONS, EXIT_TIME_OPTIONS) sits closest
@@ -5502,7 +5517,7 @@ function closeAttendanceLog(){ state.attendanceLogFor=null; render(); }
 // up to 2 minutes ahead of the real clock, so the +3 ceiling below is a safety margin rather than
 // something normal rounding will actually hit.
 function checkInMaxArrival(sess){
-  if(toKey(sess.date)!==toKey(simNow())) return CENTER_CLOSE;
+  if(toKey(sess.date)!==toKey(simNow())) return sessCloseMin(sess);
   const now=nowMinutesOfDay();
   const nearestFive=Math.round(now/EXIT_STEP)*EXIT_STEP;
   return Math.min(nearestFive, now+3);
@@ -5513,8 +5528,9 @@ function checkInMaxArrival(sess){
 // is never empty.
 function checkInArrivalOptions(sess){
   const cap=checkInMaxArrival(sess);
-  const options=CHECKIN_TIME_OPTIONS.filter(function(t){ return t<=cap; });
-  return options.length? options : [CHECKIN_TIME_OPTIONS[0]];
+  const all=exitTimeOptionsOn(toKey(sess.date)); // the day's own hours (summer mornings, Dec 2026)
+  const options=all.filter(function(t){ return t<=cap; });
+  return options.length? options : [all[0]];
 }
 // Defaults the arrival dropdown to whichever CHECKIN_TIME_OPTIONS value is closest to the real
 // current clock (5.24, revised 5.27 to use an absolute time rather than an offset from this
@@ -5925,7 +5941,7 @@ function openCheckOut(sessionId){
   const present=checkedInPresentForCurrentViewer();
   if(present.length===0) return;
   const sess=sessionId? findSession(sessionId) : present.slice().sort(function(a,b){ return a.actualEnd-b.actualEnd; })[0];
-  state.checkOut={sessionId:sess.id, exitTime:nearestOption(EXIT_TIME_OPTIONS, nowMinutesOfDay())};
+  state.checkOut={sessionId:sess.id, exitTime:nearestOption(exitTimeOptionsOn(toKey(sess.date)), nowMinutesOfDay())};
   render();
 }
 function closeCheckOut(){ state.checkOut=null; render(); }
@@ -5992,15 +6008,16 @@ function renderCheckedOutTodayPanel(){
 // CENTER_CLOSE in the first place (see possibleStarts()), so there's never a legitimate reason for
 // anyone to still be "in progress" once it's past close.
 function autoCheckOutPastClose(){
-  if(nowMinutesOfDay()<CENTER_CLOSE) return 0;
+  const close=dayHoursOn(toKey(simNow())).close; // 12pm on summer days (Dec 2026)
+  if(nowMinutesOfDay()<close) return 0;
   const overdue=checkedInTodayStillPresent();
   overdue.forEach(function(s){
-    s.actualEnd=CENTER_CLOSE;
+    s.actualEnd=close;
     s.checkedOut=true;
     dbWrite('auto-checking out at close', function(){ return supabaseClient.from('sessions').update({actual_end_min:s.actualEnd, checked_out:true}).eq('id', s.id); });
   });
   if(overdue.length){
-    toast(overdue.length+' student'+(overdue.length===1?'':'s')+' automatically checked out at close ('+minToLabel(CENTER_CLOSE)+').');
+    toast(overdue.length+' student'+(overdue.length===1?'':'s')+' automatically checked out at close ('+minToLabel(close)+').');
   }
   return overdue.length;
 }
@@ -10870,10 +10887,10 @@ function renderCheckedInPanel(){
       const cd=countdownInfo(s.actualEnd);
       html+='<tr><td>'+student.name+'</td><td class="small">'+(s.online?'Online':(pod?pod.name:'—'))+' · '+instrLabel+'</td>'
         +'<td><select onchange="setActualStart(\''+s.id+'\',this.value)">'
-          +EXIT_TIME_OPTIONS.map(function(t){ return '<option value="'+t+'"'+(t===s.actualStart?' selected':'')+'>'+minToLabel(t)+'</option>'; }).join('')
+          +exitOptionsHtml(s.actualStart, toKey(s.date))
         +'</select></td>'
         +'<td><select onchange="setExitTime(\''+s.id+'\',this.value)">'
-          +exitOptionsHtml(s.actualEnd)
+          +exitOptionsHtml(s.actualEnd, toKey(s.date))
         +'</select>'
         +(adjusted? ' <span class="small muted">(usually '+minToLabel(defaultEnd)+')</span>' : '')
         +'</td><td><span class="badge '+cd.cls+'">'+cd.label+'</span></td>'
@@ -11126,7 +11143,7 @@ function renderCheckInModal(){
     +checkInArrivalOptions(sess).map(function(t){ return '<option value="'+t+'"'+(t===arrival?' selected':'')+'>'+minToLabel(t)+'</option>'; }).join('')
     +'</select>';
   html+='<label>Exit time</label><select onchange="setCheckInExit(this.value)">'
-    +exitOptionsHtml(exitTime)
+    +exitOptionsHtml(exitTime, dateKey)
     +'</select>';
   if(adjusted){
     html+='<div class="banner accent">Exit time adjusted — auto-filled would\'ve been '+minToLabel(autoEnd)+'.</div>';
@@ -11136,8 +11153,9 @@ function renderCheckInModal(){
   // Late arrival whose full session would run past close (Oct 2026) — say so, rather than silently
   // giving them a shorter session.
   const fullEnd=uncappedExitTime(sess, offset);
-  if(fullEnd>CENTER_CLOSE){
-    html+='<div class="banner warn">Arrived late — a full session would run to '+minToLabel(fullEnd)+', past closing, so their finish time is set to '+minToLabel(CENTER_CLOSE)+' ('+(fullEnd-CENTER_CLOSE)+' min short).</div>';
+  const closeMin=sessCloseMin(sess);
+  if(fullEnd>closeMin){
+    html+='<div class="banner warn">Arrived late — a full session would run to '+minToLabel(fullEnd)+', past closing, so their finish time is set to '+minToLabel(closeMin)+' ('+(fullEnd-closeMin)+' min short).</div>';
   }
   html+='<div style="display:flex;gap:8px;margin-top:14px;justify-content:flex-end">'
     +'<button class="btn ghost" onclick="closeCheckIn()">Cancel</button>'
@@ -11164,7 +11182,7 @@ function renderCheckOutModal(){
     +present.map(function(s){ const st=findStudent(s.studentId); const pod=findPod(s.podId); return '<option value="'+s.id+'"'+(s.id===sess.id?' selected':'')+'>'+st.name+(pod? ' — '+pod.name : '')+'</option>'; }).join('')
   +'</select>';
   html+='<label>Time exited</label><select onchange="setCheckOutExit(this.value)">'
-    +EXIT_TIME_OPTIONS.map(function(t){ return '<option value="'+t+'"'+(t===f.exitTime?' selected':'')+'>'+minToLabel(t)+'</option>'; }).join('')
+    +exitOptionsHtml(f.exitTime, toKey(sess.date))
   +'</select>';
   html+='<div style="display:flex;gap:8px;margin-top:14px;justify-content:flex-end">'
     +'<button class="btn ghost" onclick="closeCheckOut()">Cancel</button>'
