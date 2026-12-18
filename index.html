@@ -8820,6 +8820,15 @@ function renderRole(){
 
 /* ---------- STAFF ---------- */
 function podCoverageSummary(podId, weekday, date){
+  // Summer days show the summer shift, not the regular afternoon roster (Dec 2026, per Allie: "pod
+  // seating is still on afternoon times").
+  const tb=termBreakOn(date);
+  if(tb){
+    const sh=termBreakShiftOn(tb, podId, date);
+    if(!sh) return 'Unassigned'+(termBreakDayUnassigned(tb, podId, toKey(date))? ' this day' : '')+' · summer';
+    const who=findInstructor(sh.instructorId);
+    return (who? who.name : 'Unassigned')+' '+minToLabel(sh.start)+'–'+minToLabel(sh.end)+' · summer';
+  }
   const dayOv=dayOverrideFor(podId, toKey(date));
   if(dayOv) return (dayOv.instructorId? findInstructor(dayOv.instructorId).name : 'Unassigned')+' '+rangeLabel(dayOv.start,dayOv.end-dayOv.start)+' · one-off';
   const blocks=podBlocksForDay(podId, weekday);
@@ -9752,7 +9761,9 @@ function renderPodSummaryStrip(dayKey, weekday){
       +'<h3 style="margin:0">'+pod.name+'</h3>'
       +'<span class="small muted">'+coverage+'</span>'
       +'<span class="badge '+(occupancy>=cap?'full':'available')+'">'+occupancy+'/'+cap+'</span>'
-      +'<button class="btn sm ghost" style="margin-left:auto" onclick="openPodAssignForm(\''+pod.id+'\',\''+weekday+'\')">Assign</button>'
+      +(termBreakOn(selectedDate) // summer day: edit that day's summer shift (Dec 2026)
+        ? '<button class="btn sm ghost" style="margin-left:auto" onclick="openSummerShiftForm(\''+pod.id+'\',\''+dayKey+'\')">Assign</button>'
+        : '<button class="btn sm ghost" style="margin-left:auto" onclick="openPodAssignForm(\''+pod.id+'\',\''+weekday+'\')">Assign</button>')
       +(seatings? '<span class="small muted" style="width:100%">'+seatings.map(function(sg){ return sg.label+' ('+sg.time+'): <b>'+sg.count+'</b> kid'+(sg.count===1?'':'s'); }).join(' · ')+'</span>' : '')
     +'</div>'
     +(roster.length? rosterTableHtml(roster, weekday, dayKey, now) : '<div class="empty-note">Nobody assigned here yet.</div>')
@@ -11271,7 +11282,8 @@ function jumpToDate(dateStr){
 function podOptionLabel(pod, weekday, dateKey, start, duration){
   const date=new Date(dateKey);
   const fl=floorAssignmentFor(pod.id, dateKey);
-  const cov=sessionMinderFor(pod.id, weekday, start, duration, date);
+  const tb=termBreakOn(date), sh=tb? termBreakShiftOn(tb, pod.id, date) : null; // summer day: the summer shift (Dec 2026)
+  const cov=tb? {primaryInstructorId: sh? sh.instructorId : null} : sessionMinderFor(pod.id, weekday, start, duration, date);
   const who=cov.primaryInstructorId? findInstructor(cov.primaryInstructorId).name : (fl? 'No instructor' : 'Unassigned');
   const peak=peakConcurrency(pod.id, dateKey, {start, duration});
   const cap=podCapacity(pod.id);
