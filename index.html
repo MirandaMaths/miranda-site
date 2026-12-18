@@ -2727,10 +2727,24 @@ function sessionsInvolvingInstructor(instructorId, dateKey){
 // Front-desk only (5.5): instructors only ever see today's checked-in roster at their own Pod
 // (5.13), and parents never see Pod/instructor detail at all (5.7) — this is the one place the
 // full where-and-with-whom history lives, and it's deliberately not exposed anywhere else.
+// Dec 2026, per Allie ("how can she have attended and cancelled tuesday?"): when a student's regular
+// schedule is rebuilt, the old copy of each upcoming session is cancelled and a new one made for the
+// same slot, so History showed "Cancelled" and "Attended" side by side for one visit. A cancelled
+// session is hidden as a replaced copy when another, not-cancelled session for the same student
+// overlaps it on the same day, and nobody cancelled it on purpose (no parent / one-off cancel).
+function isReplacedCopy(s){
+  if(s.status!=='cancelled' || s.parentCancelled || s.oneOffCancel) return false;
+  const key=toKey(s.date);
+  return sessions.some(function(o){
+    return o!==s && o.studentId===s.studentId && o.status!=='cancelled' && toKey(o.date)===key
+      && o.start < s.start+s.duration && s.start < o.start+o.duration;
+  });
+}
 function studentAttendanceLog(studentId){
   const todayKey=toKey(simNow());
   return sessions.filter(function(s){
     if(s.studentId!==studentId) return false;
+    if(isReplacedCopy(s)) return false;
     const sessKey=toKey(s.date);
     return sessKey<todayKey || (sessKey===todayKey && s.status!=='scheduled');
   })
@@ -12880,12 +12894,20 @@ function renderAttendanceLogModal(){
       const pod=findPod(s.podId);
       const instrLabel = s.instructorId2? (findInstructor(s.instructorId).name+' → '+findInstructor(s.instructorId2).name+' ('+minToLabel(s.handoff)+')')
         : (s.instructorId? findInstructor(s.instructorId).name : '—');
+      // Dec 2026, per Allie: a missed session reads as "Not attended", "Cancelled – makeup credit" or
+      // "Cancelled – no makeup credit". Credits don't point back at the session that earned them, so a
+      // cancellation counts as credited when a credit for this student was issued for that same day
+      // (parent cancel, excused, closure, or one added by hand), or when it was a make-up whose own
+      // credit went back. An excused absence always earns one.
+      const gotCredit = s.status==='excused' || (s.status==='cancelled' && (!!s.creditId || credits.some(function(c){
+        return c.studentId===s.studentId && c.issuedDate && toKey(c.issuedDate)===toKey(s.date);
+      })));
       const statusBadge={
-        scheduled:'<span class="badge soon">Scheduled</span>',
+        scheduled:'<span class="badge soon">Not marked</span>',
         attended:'<span class="badge available">Attended</span>',
-        'no-show':'<span class="badge full">No-show</span>',
-        excused:'<span class="badge booked">Excused</span>',
-        cancelled:'<span class="small muted">Cancelled</span>',
+        'no-show':'<span class="badge full">Not attended</span>',
+        excused:'<span class="badge booked">Cancelled – makeup credit</span>',
+        cancelled: gotCredit? '<span class="badge booked">Cancelled – makeup credit</span>' : '<span class="small muted">Cancelled – no makeup credit</span>',
       }[s.status] || s.status;
       let detail='';
       if(s.status==='attended' && s.actualStart!=null){
