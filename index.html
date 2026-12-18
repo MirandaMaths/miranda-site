@@ -1338,6 +1338,8 @@ function termBreakPickBestPod(termBreak, weekday, dateKey, start, duration, year
   // unassigned days left out) -- see termBreakShiftOn.
   const staffed=podsInFillOrder().filter(function(p){ return !!termBreakShiftOn(termBreak, p.id, new Date(dateKey)); });
   const order=podsRankedForYear(staffed, year);
+  // No room left across everyone on shift (kids in unstaffed Pods included) — see termBreakOpenSeatsAt.
+  if(termBreakOpenSeatsAt(termBreak, weekday, dateKey, start, duration).seats<=0) return null;
   for(let i=0;i<order.length;i++){
     const podId=order[i].id;
     if(podCapacityBlocked(podId, dateKey, {start, duration})) continue;
@@ -1351,13 +1353,22 @@ function termBreakPickBestPod(termBreak, weekday, dateKey, start, duration, year
 function termBreakOpenSeatsAt(termBreak, weekday, dateKey, blockStart, blockLen){
   let seats=0, staffed=0;
   const blockEnd=blockStart+blockLen;
+  const onShift={};
   pods.forEach(function(pod){
     if(!termBreakShiftOn(termBreak, pod.id, new Date(dateKey))) return; // nobody on it that day (see termBreakShiftOn)
     staffed++;
+    onShift[pod.id]=true;
     const peak=peakInWindow(pod.id, dateKey, blockStart, blockEnd);
     seats += Math.max(0, podCapacity(pod.id)-peak);
   });
-  seats = Math.max(0, seats - unassignedPeakInWindow(dateKey, blockStart, blockEnd));
+  // Kids with no Pod, and kids placed in a Pod nobody is on that day (Dec 2026, per Allie: Pod 1 was
+  // unassigned for a day with 13 kids in it and parents could still book every time), still need a
+  // seat with someone who is on, so they take seats from the staffed Pods.
+  const loose=sessions.filter(function(s){
+    return !s.online && toKey(s.date)===dateKey && sessionTakesSeat(s) && (!s.podId || !onShift[s.podId])
+      && s.start<blockEnd && blockStart<s.start+s.duration;
+  }).map(function(s){ return {start:Math.max(s.start,blockStart), end:Math.min(s.start+s.duration,blockEnd)}; });
+  seats = Math.max(0, seats - peakConcurrencyOf(loose));
   return {seats, staffed};
 }
 // One reference date per weekday within a term break's own range — same idea as
