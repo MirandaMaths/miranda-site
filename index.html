@@ -10687,6 +10687,7 @@ function renderStaff(){
   html+=renderWaitlistModal();
   html+=renderWaitlistMoveModal();
   html+=renderClosedDayModal();
+  html+=renderTimeChangeRequestModal(); // the "Set days" / "Change" form from the new-year regular days list (Dec 2026)
 
   return html;
 }
@@ -14354,7 +14355,8 @@ function renderTimeChangeRequestModal(){
   // per Allie: "also join the waitlist needs to be embedded into change regular day/time, not out
   // as it's own button") — a parent who can't find a day/time that works in the pickers above now
   // starts a waitlist join from right here instead of a standalone dashboard link.
-  html+='<div style="margin-top:10px"><a href="#" class="small" onclick="openParentWaitlistFromTimeChangeRequest();return false;">Can\'t find a day/time that works? Join the waitlist instead</a></div>';
+  const parentView = currentUser? currentUser.role==='parent' : state.role==='parent'; // staff open this from Schedule too (Dec 2026)
+  if(parentView) html+='<div style="margin-top:10px"><a href="#" class="small" onclick="openParentWaitlistFromTimeChangeRequest();return false;">Can\'t find a day/time that works? Join the waitlist instead</a></div>';
   html+='<div style="display:flex;gap:8px;margin-top:6px;justify-content:flex-end">'
     +'<button class="btn ghost" onclick="closeTimeChangeRequestForm()">Cancel</button>'
     +'<button class="btn primary" onclick="submitTimeChangeRequest()">Confirm change</button>'
