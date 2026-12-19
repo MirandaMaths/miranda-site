@@ -3719,9 +3719,11 @@ function applyStopEnrollment(student, effectiveFrom, note){
 // submitTimeChangeRequest() applying it directly and immediately, no approval step at all. `selfService`
 // only changes the toast wording (a parent shouldn't see their own note quoted back at them
 // third-person, the way front desk does when reviewing someone else's).
-function applyTimeChange(student, effectiveFrom, recurring, note, selfService){
+function applyTimeChange(student, effectiveFrom, recurring, note, selfService, duration){
   const effKey=toKey(effectiveFrom);
-  const change={id:newId()||('pc'+(nextPlanChangeId++)), effectiveFrom:effectiveFrom, stopped:false, sessionsPerWeek:recurring.length, recurring:recurring};
+  // duration (Dec 2026): a session length to use from this date, set when picking new-year days.
+  // Left out, the change keeps whatever length was already in place.
+  const change={id:newId()||('pc'+(nextPlanChangeId++)), effectiveFrom:effectiveFrom, stopped:false, sessionsPerWeek:recurring.length, recurring:recurring, duration:duration||null};
   student.planChanges=(student.planChanges||[]).filter(function(pc){ return toKey(pc.effectiveFrom)!==effKey; });
   student.planChanges.push(change);
   let movedCount=0;
@@ -3742,7 +3744,7 @@ function applyTimeChange(student, effectiveFrom, recurring, note, selfService){
   });
   dbWrite('scheduling a time change', function(){
     return supabaseClient.from('student_plan_changes').delete().eq('student_id', student.id).eq('effective_from', effKey).then(function(){
-      return supabaseClient.from('student_plan_changes').insert({id:change.id, student_id:student.id, effective_from:effKey, stopped:false, sessions_per_week:change.sessionsPerWeek});
+      return supabaseClient.from('student_plan_changes').insert({id:change.id, student_id:student.id, effective_from:effKey, stopped:false, sessions_per_week:change.sessionsPerWeek, duration:change.duration});
     }).then(function(r){
       if(r.error || !change.recurring.length) return r;
       return supabaseClient.from('student_plan_change_recurring').insert(change.recurring.map(function(rec){
@@ -3869,7 +3871,32 @@ function openNewYearDaysForm(studentId){
     seed.push({weekday:wd, start:starts[0]});
   }
   seed=seed.slice(0, n);
-  state.timeChangeRequestForm={studentId:studentId, newYear:true, effectiveFrom:k, currentRecurring:[], recurring:seed, note:'', error:''};
+  state.timeChangeRequestForm={studentId:studentId, newYear:true, effectiveFrom:k, currentRecurring:[], recurring:seed, note:'', error:'',
+    sessionsPerWeek:n, duration:(p && p.duration) || student.duration};
+  render();
+}
+// Staff can also change how many sessions a week and how long each one is for the new year (Dec 2026,
+// per Allie: "i need to be able to select the number of weekly sessions and the length of each too").
+// Adding a session adds a row on the next free weekday; taking one away drops the last row.
+function setNewYearSessionsPerWeek(value){
+  const f=state.timeChangeRequestForm; if(!f) return;
+  const n=Math.max(1, Math.min(5, Number(value)||1));
+  const starts=possibleStarts(f.duration);
+  while(f.recurring.length<n){
+    const used=f.recurring.map(function(r){ return r.weekday; });
+    const wd=WEEKDAY_KEYS.find(function(d){ return used.indexOf(d)<0; }) || WEEKDAY_KEYS[0];
+    f.recurring.push({weekday:wd, start:starts[0]});
+  }
+  f.recurring=f.recurring.slice(0, n);
+  f.sessionsPerWeek=n; f.error='';
+  render();
+}
+function setNewYearDuration(value){
+  const f=state.timeChangeRequestForm; if(!f) return;
+  f.duration=Number(value); f.error='';
+  // A longer session may not fit at a late start — move any such row to the latest start that fits.
+  const starts=possibleStarts(f.duration);
+  f.recurring.forEach(function(r){ if(starts.length && starts.indexOf(r.start)<0) r.start=starts[starts.length-1]; });
   render();
 }
 function resetRegularDaysForNewYear(){
@@ -4216,15 +4243,16 @@ function submitTimeChangeRequest(){
   const stillFull=recurring.filter(function(r, idx){
     const orig=f.currentRecurring && f.currentRecurring[idx];
     if(orig && orig.weekday===r.weekday && orig.start===r.start) return false; // unchanged — already their seat, not a new claim
-    return !standingSlotHasAvailability(r.weekday, r.start, student.duration, student.year);
+    return !standingSlotHasAvailability(r.weekday, r.start, (f.newYear && f.duration) || student.duration, student.year);
   });
   if(stillFull.length){
     f.error='One of your picked times just filled up ('+stillFull.map(function(r){ return r.weekday+' '+minToLabel(r.start); }).join(', ')+') — pick a different time for that row, or use "Join waitlist" instead.';
     render(); return;
   }
   state.timeChangeRequestForm=null;
-  applyTimeChange(student, effectiveFrom, recurring, f.note.trim(), true);
-  if(f.newYear) toast(student.name+'\'s '+newYearLabel()+' days are set: '+recurringSummary({recurring:recurring})+', from '+fmtShort(effectiveFrom)+'.', 6000);
+  const newLen = f.newYear? (f.duration || student.duration) : null;
+  applyTimeChange(student, effectiveFrom, recurring, f.note.trim(), true, newLen);
+  if(f.newYear) toast(student.name+'\'s '+newYearLabel()+' days are set: '+recurringSummary({recurring:recurring})+', '+newLen+' min each, from '+fmtShort(effectiveFrom)+'.', 6000);
 }
 
 // Everything a parent should be told is changing about a child's schedule (5.20) — any front-desk-
@@ -14310,12 +14338,20 @@ function renderTimeChangeRequestModal(){
   const f=state.timeChangeRequestForm;
   if(!f) return '';
   const student=findStudent(f.studentId);
-  const starts=possibleStarts(student.duration);
+  const parentView = currentUser? currentUser.role==='parent' : state.role==='parent'; // staff open this from Schedule too (Dec 2026)
+  const len = (f.newYear && f.duration) || student.duration;
   let html='<div class="overlay" onclick="if(event.target===this) closeTimeChangeRequestForm()"><div class="modal">';
   if(f.newYear){
     html+='<h3>'+student.name+'\'s regular days for '+newYearLabel()+'</h3>';
     html+='<p>Choose the day'+(f.recurring.length>1?'s':'')+' and time'+(f.recurring.length>1?'s':'')+' '+student.name+' will come each week from <b>'+fmtLong(new Date(f.effectiveFrom))+'</b>. Only times with room are shown.</p>'
-      +(student.recurring && student.recurring.length? '<p class="small muted">This year: '+recurringSummary(student)+'</p>' : '');
+      +(student.recurring && student.recurring.length? '<p class="small muted">This year: '+recurringSummary(student)+', '+student.sessionsPerWeek+'x/week, '+student.duration+' min</p>' : '');
+    if(!parentView){
+      html+='<div class="row2"><div><label>Sessions per week</label><select onchange="setNewYearSessionsPerWeek(this.value)">'
+          +[1,2,3,4,5].map(function(n){ return '<option value="'+n+'"'+(n===f.recurring.length?' selected':'')+'>'+n+'</option>'; }).join('')
+        +'</select></div><div><label>Length of each session</label><select onchange="setNewYearDuration(this.value)">'
+          +DURATIONS.map(function(d){ return '<option value="'+d+'"'+(d===len?' selected':'')+'>'+d+' min</option>'; }).join('')
+        +'</select></div></div>';
+    }
   } else {
   html+='<h3>Change '+student.name+'\'s regular day/time</h3>';
   // Sept 2026, per Allie's own wording for this box.
@@ -14342,9 +14378,9 @@ function renderTimeChangeRequestModal(){
   // has selected always stays in the list even if it's since gone full, so the dropdown never
   // silently discards their pick out from under them — that case is instead flagged right below
   // with a "Join waitlist" button.
-  html+=renderTimeChangeRecurringPickers(f.recurring, f.currentRecurring, student.duration, student.year, null);
+  html+=renderTimeChangeRecurringPickers(f.recurring, f.currentRecurring, len, student.year, null);
   html+='<div style="margin:-8px 0 14px">'+f.recurring.map(function(slot, idx){
-    const available=standingSlotHasAvailability(slot.weekday, slot.start, student.duration, student.year);
+    const available=standingSlotHasAvailability(slot.weekday, slot.start, len, student.year);
     return available? '' : '<div class="small" style="margin-bottom:6px">'+slot.weekday+' '+minToLabel(slot.start)+' — '
       +'<span class="badge full">Full right now</span> <button class="btn sm ghost" style="margin-left:6px" onclick="joinWaitlistFromTimeChangeRequest('+idx+')">Join waitlist for this time</button>'
     +'</div>';
@@ -14355,7 +14391,6 @@ function renderTimeChangeRequestModal(){
   // per Allie: "also join the waitlist needs to be embedded into change regular day/time, not out
   // as it's own button") — a parent who can't find a day/time that works in the pickers above now
   // starts a waitlist join from right here instead of a standalone dashboard link.
-  const parentView = currentUser? currentUser.role==='parent' : state.role==='parent'; // staff open this from Schedule too (Dec 2026)
   if(parentView) html+='<div style="margin-top:10px"><a href="#" class="small" onclick="openParentWaitlistFromTimeChangeRequest();return false;">Can\'t find a day/time that works? Join the waitlist instead</a></div>';
   html+='<div style="display:flex;gap:8px;margin-top:6px;justify-content:flex-end">'
     +'<button class="btn ghost" onclick="closeTimeChangeRequestForm()">Cancel</button>'
