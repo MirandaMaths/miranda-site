@@ -1200,7 +1200,13 @@ function termBreakCoverageFor(termBreak, podId, weekday){
 // term_break_coverage.start_min/end_min), and any single date can be set on its own
 // (t.shiftDays, from term_break_shift_days), which wins. Who works it is unchanged (t.coverage).
 // Bookings aren't limited by these times — they're the staff's hours, set once students are placed.
+// Second rooms (e.g. Miranda's ESMS) don't run over summer (Dec 2026, per Allie: "i want it clear that
+// ESMS is not running over the summer period"). Their Sections have no summer shifts, take no summer
+// bookings, and say so wherever summer shifts are shown.
+function summerRoomClosed(podId){ const p=findPod(podId); return !!p && podLocation(p)!=='main'; }
+const SUMMER_ROOM_CLOSED_LABEL='Not running over summer';
 function termBreakShiftOn(tb, podId, date){
+  if(summerRoomClosed(podId)) return null;
   const weekday=WEEKDAY_KEYS[(date.getDay()+6)%7];
   const dk=toKey(date);
   const day=(tb.shiftDays||[]).find(function(d){ return d.podId===podId && d.dateKey===dk; });
@@ -8873,6 +8879,7 @@ function podCoverageSummary(podId, weekday, date){
   // seating is still on afternoon times").
   const tb=termBreakOn(date);
   if(tb){
+    if(summerRoomClosed(podId)) return SUMMER_ROOM_CLOSED_LABEL;
     const sh=termBreakShiftOn(tb, podId, date);
     if(!sh) return 'Unassigned'+(termBreakDayUnassigned(tb, podId, toKey(date))? ' this day' : '')+' · summer';
     const who=findInstructor(sh.instructorId);
@@ -8916,6 +8923,7 @@ function renderCoverageGrid(weekDates){
       const tbDay=termBreakOn(d);
       if(tbDay){
         if(isClosedDate(d)){ html+='<td class="small muted">Closed</td>'; return; }
+        if(summerRoomClosed(pod.id)){ html+='<td class="small muted">'+SUMMER_ROOM_CLOSED_LABEL+'</td>'; return; }
         if(termBreakDayUnassigned(tbDay, pod.id, dk)){ html+=summerUnassignedCellHtml(pod.id, dk); return; }
         const sh=termBreakShiftOn(tbDay, pod.id, d);
         if(!sh){ html+='<td class="small muted" style="cursor:pointer" onclick="openSummerShiftForm(\x27'+pod.id+'\x27,\x27'+dk+'\x27)" title="Nobody on this Pod — click to put someone on for this day">— ☀️</td>'; return; }
@@ -10133,6 +10141,7 @@ function renderTermBreaksPanel(){
       +'</div>';
       html+='<div style="overflow-x:auto"><table><tr><th>Pod</th>'+WEEKDAY_KEYS.map(function(wd){ return '<th>'+wd+'</th>'; }).join('')+'</tr>';
       pods.forEach(function(pod){
+        if(summerRoomClosed(pod.id)){ html+='<tr><td><b>'+pod.name+'</b></td><td colspan="'+WEEKDAY_KEYS.length+'" class="small muted">'+SUMMER_ROOM_CLOSED_LABEL+'</td></tr>'; return; }
         html+='<tr><td><b>'+pod.name+'</b></td>'+WEEKDAY_KEYS.map(function(wd){
           const current=termBreakCoverageFor(t, pod.id, wd)||'';
           // Available instructors first (Nov 2026), each labelled with what they told us.
@@ -10285,6 +10294,7 @@ function renderSummerShiftTimesPanel(){
   podsOn.forEach(function(p){
     html+='<tr><td><b>'+p.name+'</b></td>'+dates.map(function(d){
       if(isClosedDate(d)) return '<td class="small muted">Closed</td>';
+      if(summerRoomClosed(p.id)) return '<td class="small muted">'+SUMMER_ROOM_CLOSED_LABEL+'</td>';
       if(termBreakDayUnassigned(tb, p.id, toKey(d))) return summerUnassignedCellHtml(p.id, toKey(d));
       const sh=termBreakShiftOn(tb, p.id, d);
       if(!sh) return '<td class="small muted" style="cursor:pointer" onclick="openSummerShiftForm(\x27'+p.id+'\x27,\x27'+toKey(d)+'\x27)" title="Nobody on this Pod — click to put someone on">—</td>';
@@ -10326,6 +10336,7 @@ function fitSummerWeekToBookings(wi){
 // on it. Front desk picks anyone (or nobody) and any times; availability isn't checked.
 function summerShiftDayRecord(tb, podId, dateKey){ return (tb.shiftDays||[]).find(function(d){ return d.podId===podId && d.dateKey===dateKey; }) || null; }
 function openSummerShiftForm(podId, dateKey){
+  if(summerRoomClosed(podId)){ toast((findPod(podId)||{}).name+' isn\'t running over summer, so it has no summer shifts.'); return; }
   const tb=termBreakOn(new Date(dateKey)) || summerBreakForBooking(true); if(!tb) return;
   const sh=termBreakShiftOn(tb, podId, new Date(dateKey));
   const wd=WEEKDAY_KEYS[(new Date(dateKey).getDay()+6)%7];
