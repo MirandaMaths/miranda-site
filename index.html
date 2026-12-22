@@ -8585,15 +8585,29 @@ function currentHolds(){
 function pastHolds(){
   return allHoldsFlat().filter(function(r){ return holdStatus(r.hold)==='ended'; });
 }
+// Search by child or parent name (Dec 2026, per Allie: "can i have a search bar for current and
+// upcoming holds?"). Every word typed has to match somewhere in the two names.
+function holdMatchesSearch(r, q){
+  const parent=r.student.parentId? findParent(r.student.parentId) : null;
+  const text=((r.student.name||'')+' '+((parent && parent.name)||'')).toLowerCase();
+  return q.toLowerCase().split(/\s+/).every(function(w){ return text.indexOf(w)>=0; });
+}
 function renderCurrentHoldsPanel(){
   const rows=currentHolds();
+  const q=(state.holdSearch||'').trim();
+  const shown=q? rows.filter(function(r){ return holdMatchesSearch(r, q); }) : rows;
   let html=sectionOpen('holdsCurrent','Current & upcoming holds ('+rows.length+')',
     '<button class="btn sm primary" onclick="openHoldForm(\'\')">+ Hold</button>');
   html+='<p>Every active or scheduled hold — placed here or from an approved parent request — for keeping billing in sync: any make-up credits issued for late notice, and month by month how many sessions were cancelled versus how many they\'re still on track to attend.</p>';
+  if(rows.length>0){
+    html+='<div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center;margin-bottom:10px"><input type="search" placeholder="Search child or parent…" aria-label="Search current and upcoming holds" value="'+escapeHtml(state.holdSearch||'')+'" oninput="state.holdSearch=this.value;render()" style="max-width:260px"/>'
+      +(q? '<span class="small muted">'+shown.length+' of '+rows.length+'</span>' : '')+'</div>';
+  }
   if(rows.length===0){ html+='<div class="empty-note">No current or upcoming holds.</div>'; }
+  else if(shown.length===0){ html+='<div class="empty-note">No current or upcoming holds match that search.</div>'; }
   else{
     html+='<table><tr><th>Student</th><th>Dates</th><th>Status</th><th>Note</th><th>Make-up credits</th><th>Sessions by month</th><th></th></tr>';
-    rows.forEach(function(r){ html+=holdReportRowHtml(r); });
+    shown.forEach(function(r){ html+=holdReportRowHtml(r); });
     html+='</table>';
   }
   html+='</div>';
