@@ -11778,13 +11778,42 @@ function deleteParent(parentId){
     removeLocally();
   });
 }
+// "Email how to sign in" (Dec 2026, per Allie: "another button for us to send another email to active
+// parents ... this is how to access mathq") — shown beside Active on the Parents tab only. The
+// send-access-email Edge Function writes and sends it; no passwords or reset links in it.
+var accessEmailState={}; // parent id -> 'sending' | 'sent' (this visit only)
+function accessEmailButtonHtml(p){
+  const st=p.authUserId && loginStatusByAuthId && loginStatusByAuthId[p.authUserId];
+  if(!supabaseClient || !st || !st.lastSignInAt) return '';
+  if(accessEmailState[p.id]==='sending') return ' <button class="btn sm ghost" disabled>Sending…</button>';
+  return ' <button class="btn sm ghost" onclick="sendAccessEmail(\''+p.id+'\')" title="Email them the steps to open MATHQ and sign in">'
+    +(accessEmailState[p.id]==='sent'? 'Sent ✓ Send again' : 'Email how to sign in')+'</button>';
+}
+function sendAccessEmail(parentId){
+  const p=parents.find(function(x){ return x.id===parentId; });
+  if(!p || !supabaseClient || !currentUser || accessEmailState[parentId]==='sending') return;
+  if(!confirm('Email '+p.name+' at '+p.email+' the steps to access MATHQ?\n\nIt has the MATHQ link, the email address they sign in with, and what to do if they\'ve forgotten their password.')) return;
+  const before=accessEmailState[parentId];
+  accessEmailState[parentId]='sending'; render();
+  supabaseClient.functions.invoke('send-access-email', {body:{parentId:parentId}}).then(function(r){
+    const err=(r && r.error && (r.error.message||String(r.error))) || (r && r.data && r.data.error);
+    if(err) throw new Error(err);
+    accessEmailState[parentId]='sent';
+    toast('MATHQ access email sent to '+p.name+' ('+p.email+').', 6000);
+    render();
+  }).catch(function(err){
+    accessEmailState[parentId]=before;
+    toast('Could not email '+p.name+' — '+(err&&err.message?err.message:'unknown error'), 7000);
+    render();
+  });
+}
 function parentRowHtml(p){
   const kids=(p.studentIds||[]).map(function(sid){ const s=findStudent(sid); if(!s) return null;
     const left=isStudentInactive(s)? studentMakeUpsLeft(s) : 0;
     return s.name+(s.parentId!==p.id? ' <span class="muted">(as 2nd parent)</span>' : '')+(left? ' <span class="badge soon">'+left+' make-up'+(left===1?'':'s')+' left</span>' : ''); }).filter(Boolean);
   const loginCell = loginStatusCellHtml(p.authUserId,
     '<button class="btn sm ghost" onclick="inviteLogin(\''+p.email+'\',\'parent\',\''+p.id+'\',\''+p.name.replace(/'/g,"\\'")+'\')">Invite login</button>',
-    resendInviteButtonHtml(p.email, 'parent', p.id, p.name));
+    resendInviteButtonHtml(p.email, 'parent', p.id, p.name))+accessEmailButtonHtml(p);
   const delBtn = parentDeleteInFlight[p.id]? '<button class="btn sm ghost" disabled>Deleting…</button>'
     : '<button class="btn sm ghost" style="color:var(--danger)" onclick="deleteParent(\''+p.id+'\')">Delete</button>';
   return '<tr><td>'+p.name+'</td><td class="small">'+p.email+'</td><td class="small">'+(kids.length? kids.join(', ') : '—')+'</td><td>'+loginCell+'</td><td><button class="btn sm ghost" onclick="openEditParentForm(\''+p.id+'\')">Edit details</button> '+delBtn+'</td></tr>';
