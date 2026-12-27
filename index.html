@@ -10189,6 +10189,14 @@ function setSummerAttendFilter(field, value){
   state.summerAttendFilter[field]=value;
   render();
 }
+// How many sessions a child is booked past their summer allowance, and the front desk "14 of 11 · 3 over"
+// label (Dec 2026, per Allie: "people are over booking sessions they havent paid for"). The count used
+// to stop at the allowance, which hid it.
+function summerOverBy(tb, studentId){ return Math.max(0, studentTermBreakUsed(tb, studentId)-studentTermBreakCredits(tb, studentId)); }
+function summerBookedLabel(tb, studentId){
+  const over=summerOverBy(tb, studentId);
+  return studentTermBreakUsed(tb, studentId)+' of '+studentTermBreakCredits(tb, studentId)+(over? ' <b style="color:var(--danger)">· '+over+' over</b>' : '');
+}
 function summerAttendStatus(student, tb){
   const skip=summerSkipReason(student, tb);
   if(skip) return {key:'skip', html:'<span class="badge expired">'+skip+'</span>'};
@@ -10206,15 +10214,16 @@ function renderSummerAttendancePanel(){
     .map(function(s){ return {s:s, st:summerAttendStatus(s, tb)}; });
   const counts={notset:0, set:0, skip:0};
   rows.forEach(function(r){ counts[r.st.key]++; });
+  const isOver=function(r){ return summerOverBy(tb, r.s.id)>0; };
   html+='<p class="small muted">'+tb.label+', '+fmtShort(tb.startDate)+'–'+fmtShort(tb.endDate)+(tb.visibleToParents? '' : ' · <b>hidden from parents</b> (you can still place students)')+'. Click Manage to change a student\'s summer days. Front desk bookings aren\'t limited by the family\'s summer allowance. The day after summer ends, each student\'s unbooked summer sessions automatically become make-up credits (valid 3 months, noted "'+SUMMER_CREDIT_NOTE+'").</p>';
   html+='<div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center;margin-bottom:10px">'
     +'<input type="search" placeholder="Search student…" value="'+escapeHtml(flt.q)+'" oninput="setSummerAttendFilter(\'q\',this.value)" style="max-width:220px"/>'
-    +[['all','All'],['notset','Not set yet ('+counts.notset+')'],['set','Set ('+counts.set+')'],['skip','Not needed ('+counts.skip+')']].map(function(o){
+    +[['all','All'],['notset','Not set yet ('+counts.notset+')'],['set','Set ('+counts.set+')'],['skip','Not needed ('+counts.skip+')'],['over','Over ('+rows.filter(isOver).length+')']].map(function(o){
       return '<button class="btn sm'+(flt.show===o[0]?' primary':' ghost')+'" onclick="setSummerAttendFilter(\'show\',\''+o[0]+'\')">'+o[1]+'</button>';
     }).join('')
   +'</div>';
   const q=(flt.q||'').trim().toLowerCase();
-  const shown=rows.filter(function(r){ return (flt.show==='all' || r.st.key===flt.show) && (!q || r.s.name.toLowerCase().indexOf(q)>=0); })
+  const shown=rows.filter(function(r){ return (flt.show==='all' || (flt.show==='over'? isOver(r) : r.st.key===flt.show)) && (!q || r.s.name.toLowerCase().indexOf(q)>=0); })
     .sort(function(a,b){ return a.s.name.localeCompare(b.s.name); });
   if(!shown.length){ return html+'<div class="empty-note">No students match.</div></div>'; }
   html+='<div style="overflow-x:auto"><table><tr><th>Student</th><th>Normally</th><th>Summer days</th><th>Booked</th><th>Status</th><th></th></tr>'
@@ -10224,7 +10233,7 @@ function renderSummerAttendancePanel(){
       return '<tr><td><b>'+s.name+'</b></td>'
         +'<td class="small">'+(s.sessionsPerWeek||0)+'x/week</td>'
         +'<td class="small">'+(picks.length? picks.map(function(p){ return p.weekday+' '+minToLabel(p.start); }).join(', ') : '<span class="muted">—</span>')+'</td>'
-        +'<td class="small">'+Math.min(studentTermBreakUsed(tb, s.id), studentTermBreakCredits(tb, s.id))+' of '+studentTermBreakCredits(tb, s.id)+'</td>'
+        +'<td class="small">'+summerBookedLabel(tb, s.id)+'</td>'
         +'<td>'+r.st.html+'</td>'
         +'<td><button class="btn sm" onclick="openSummerAttendForm(\''+s.id+'\')">Manage</button></td></tr>';
     }).join('')
@@ -10507,7 +10516,7 @@ function renderSummerAttendModal(){
     .sort(function(a,b){ return toKey(a.date).localeCompare(toKey(b.date)) || a.start-b.start; });
   let html='<div class="overlay" onclick="if(event.target===this) closeSummerAttendForm()"><div class="modal">';
   html+='<h3>'+student.name+' — summer days</h3>';
-  html+='<p class="small muted">'+tb.label+', '+fmtShort(tb.startDate)+'–'+fmtShort(tb.endDate)+' · normally '+(student.sessionsPerWeek||0)+'x/week · '+Math.min(studentTermBreakUsed(tb, student.id), studentTermBreakCredits(tb, student.id))+' of '+studentTermBreakCredits(tb, student.id)+' summer sessions booked</p>';
+  html+='<p class="small muted">'+tb.label+', '+fmtShort(tb.startDate)+'–'+fmtShort(tb.endDate)+' · normally '+(student.sessionsPerWeek||0)+'x/week · '+'summer sessions booked: '+summerBookedLabel(tb, student.id)+'</p>';
   if(skip) html+='<div class="banner warn">'+skip+' — they don\'t need summer days, but you can still book them.</div>';
   // Summer allowance set by hand (Dec 2026, per Allie: "make it so we can adjust the number of summer
   // credits they get").
